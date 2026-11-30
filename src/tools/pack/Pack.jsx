@@ -19,6 +19,7 @@ const plural = (n, one, many) => n + " " + (n === 1 ? one : many || one + "s");
 const pct = (a, b) => (b ? Math.max(0, Math.round((1 - a / b) * 100)) : 0);
 
 const HANDLES = [0, 2, 5, 10];
+const LANES = [1, 2, 3, 4];
 const FILTERS = [
   ["all", "All"],
   ["trim", "Trimmed"],
@@ -100,6 +101,7 @@ export default function Pack({ report = () => {} }) {
   const [ff, setFF] = useState(() => E.findFFmpeg(lsGet("ffmpeg", "")));
   const [dest, setDest] = useState(() => lsGet("dest", ""));
   const [handles, setHandles] = useState(() => lsGet("handles", 5));
+  const [lanes, setLanes] = useState(() => lsGet("lanes", 3));
   const [opts, setOpts] = useState(() => lsGet("opts", { trim: true, organize: true, includeUnused: false }));
   const [phase, setPhase] = useState("idle"); // idle | analyzing | ready | confirm | packing | done
   const [prog, setProg] = useState({ frac: 0, label: "" });
@@ -118,6 +120,7 @@ export default function Pack({ report = () => {} }) {
   const busy = phase === "analyzing" || phase === "packing";
   useEffect(() => { lsSet("dest", dest); }, [dest]);
   useEffect(() => { lsSet("handles", handles); }, [handles]);
+  useEffect(() => { lsSet("lanes", lanes); }, [lanes]);
   useEffect(() => { lsSet("opts", opts); }, [opts]);
   useEffect(() => { report(busy ? { running: true } : null); }, [busy]);
   useEffect(() => { readHistory().then(setHistory).catch(() => {}); }, []);
@@ -149,8 +152,7 @@ export default function Pack({ report = () => {} }) {
 
   function stop() {
     if (!signal.current) return;
-    signal.current.stopped = true;
-    try { if (signal.current.child) signal.current.child.kill("SIGTERM"); } catch (e) {}
+    E.stopAll(signal.current);
     setProg((p) => ({ ...p, label: "Stopping…" }));
   }
 
@@ -182,13 +184,14 @@ export default function Pack({ report = () => {} }) {
     signal.current = { stopped: false };
     const projName = String(scan.projectName || "Project").replace(/\.prproj$/i, "");
     const root = path.join(dest, projName.replace(/[\/\\:*?"<>|]/g, "-") + "_Archive_" + stamp());
-    const o = { ...opts, handles };
+    const o = { ...opts, handles, parallel: lanes };
     try {
       fs.mkdirSync(path.join(root, "Project"), { recursive: true });
       const work = plan.map((e) => ({ ...e }));
-      await E.execute(work, root, o, ff, (i, n, name, action, frac) => setProg({
+      await E.execute(work, root, o, ff, (done, n, names, action, frac, actions) => setProg({
         frac: frac * 0.92,
-        label: action === "done" ? "Files done" : (action === "trim" ? "Trimming " : "Copying ") + name + "  " + i + "/" + n,
+        label: action === "done" ? "Files done" : done + " of " + n + " done" + (lanes > 1 ? " \u00B7 " + names.length + " at once" : ""),
+        active: (names || []).map((nm, k) => ({ name: nm, trim: (actions || [])[k] === "trim" })),
       }), signal.current);
       setPlan(work);
 
@@ -232,7 +235,7 @@ export default function Pack({ report = () => {} }) {
       {plan && !editSetup ? (
         <div className="setup-line">
           <span className="grow trunc" title={dest}>
-            {(opts.trim ? handles + "s handles" : "No trim") + (opts.organize ? ", sorted" : "") + (opts.includeUnused ? ", + unused" : "") + " → " + (dest ? path.basename(dest) : "no folder")}
+            {(opts.trim ? handles + "s handles" : "No trim") + (opts.organize ? ", sorted" : "") + (opts.includeUnused ? ", + unused" : "") + ", " + lanes + " at once" + " → " + (dest ? path.basename(dest) : "no folder")}
           </span>
           <button className="ghost tight" disabled={busy || phase === "done"} onClick={() => setEditSetup(true)}>Change</button>
         </div>
@@ -260,6 +263,16 @@ export default function Pack({ report = () => {} }) {
           <span className="gap-size-label">sec each side</span>
         </div>
 
+        <div className="pack-handles">
+          <span className="gap-size-label">At once</span>
+          <div className="seg small" role="radiogroup" aria-label="How many files to pack at the same time">
+            {LANES.map((n) => (
+              <button key={n} role="radio" aria-checked={lanes === n} className={lanes === n ? "on" : ""} disabled={busy} onClick={() => setLanes(n)}>{n}</button>
+            ))}
+          </div>
+          <span className="gap-size-label">{lanes === 1 ? "file (slow or network drive)" : "files"}</span>
+        </div>
+
         <p className="help">{opts.trim
           ? "Keeps only the parts your sequences use, plus handles. No re-encode: same codec, same pixels. Your original project and media stay untouched."
           : "Copies every used file whole into one folder and relinks a copy of the project. Your original stays untouched."}</p>
@@ -278,6 +291,13 @@ export default function Pack({ report = () => {} }) {
             <span className="status trunc">{prog.label}</span>
             <button className="ghost tight" onClick={stop} disabled={!signal.current || signal.current.stopped}><Close size={12} /> Stop</button>
           </div>
+          {phase === "packing" && prog.active && prog.active.length > 0 && (
+            <ul className="pack-active">
+              {prog.active.map((a) => (
+                <li key={a.name}><span className={"pack-act small " + (a.trim ? "trim" : "copy")}>{a.trim ? <Scissors size={11} /> : <Copy size={10} />}</span><span className="trunc">{a.name}</span></li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
 

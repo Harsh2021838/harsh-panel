@@ -68,12 +68,12 @@ function findFFmpeg(extra) {
 function run(bin, args, signal) {
   return new Promise((resolve) => {
     const p = cp.spawn(bin, args);
-    if (signal) signal.child = p;
+    if (signal) { if (!signal.children) signal.children = new Set(); signal.children.add(p); }
     let out = '', err = '';
     p.stdout.on('data', (d) => { out += d; });
     p.stderr.on('data', (d) => { err += d; if (err.length > 200000) err = err.slice(-100000); });
     p.on('error', (e) => resolve({ code: -1, out, err: String(e) }));
-    p.on('close', (code) => { if (signal && signal.child === p) signal.child = null; resolve({ code, out, err }); });
+    p.on('close', (code) => { if (signal && signal.children) signal.children.delete(p); resolve({ code, out, err }); });
   });
 }
 
@@ -218,68 +218,106 @@ function summarize(plan) {
 }
 
 // ---------- execution ----------
+const STOPPED = 'Stopped. Files already written stay in the archive folder; your project was not changed.';
+
+/** Stop everything that's running: no new files start, running ffmpeg processes are ended. */
+function stopAll(signal) {
+  if (!signal) return;
+  signal.stopped = true;
+  if (signal.children) signal.children.forEach((p) => { try { p.kill('SIGTERM'); } catch (e) {} });
+}
+
+// One file: trim (falls back to a whole copy if the trim isn't clean), copy, or copy an image sequence.
+async function packOne(e, ff, signal) {
+  if (e.action === 'sequence') {
+    fs.mkdirSync(e.seqDir, { recursive: true });
+    const srcDir = path.dirname(e.src);
+    for (const f of e.frames) {
+      if (signal && signal.stopped) throw new Error(STOPPED);
+      await fs.promises.copyFile(path.join(srcDir, f), path.join(e.seqDir, f));
+    }
+    e.finalSize = e.size;
+    e.offsetTicks = 0;
+    e.done = true;
+    return;
+  }
+  if (e.action === 'trim') {
+    const args = ['-hide_banner', '-nostdin', '-y', '-v', 'error',
+      '-ss', e.trimStart.toFixed(6), '-i', e.src, '-t', (e.trimEnd - e.trimStart).toFixed(6),
+      '-map', '0:v?', '-map', '0:a?', '-c', 'copy', '-map_metadata', '0',
+      '-avoid_negative_ts', 'disabled', e.dest];
+    const r = await run(ff.ffmpeg, args, signal);
+    if (signal && signal.stopped) { try { fs.unlinkSync(e.dest); } catch (x) {} throw new Error(STOPPED); }
+    const check = r.code === 0 ? await probe(ff, e.dest) : null;
+    const expected = e.trimEnd - e.trimStart;
+    // video must start exactly at 0 so Premiere's clip times line up
+    if (check && check.duration && check.duration >= expected - 1.0 && Math.abs(check.start) <= 0.001) {
+      e.offsetTicks = Math.round(e.trimStart * TICKS);
+      e.finalSize = fs.statSync(e.dest).size;
+      e.done = true;
+      return;
+    }
+    e.note += ' \u00b7 trim failed (' + (r.err.trim().split('\n').pop() || 'bad output') + '), copied whole instead';
+    try { fs.unlinkSync(e.dest); } catch (x) {}
+    e.action = 'copy';
+  }
+  await fs.promises.copyFile(e.src, e.dest);
+  e.offsetTicks = 0;
+  e.finalSize = e.size;
+  e.done = true;
+}
+
+/**
+ * Pack every file, `opts.parallel` at a time (default 3). Biggest files start first so the slow
+ * ones overlap. onProgress(done, total, activeNames, lastAction, fraction).
+ */
 async function execute(plan, root, opts, ff, onProgress, signal) {
   const mediaRoot = path.join(root, 'Media');
   const taken = new Set();
   const work = plan.filter((e) => ['trim', 'copy', 'sequence'].includes(e.action));
-  const total = work.reduce((s, e) => s + (e.estSize || 1), 0) || 1;
-  let n = 0, doneBytes = 0;
+
+  // Names are decided up front, in plan order, so running in parallel never changes them.
   for (const e of work) {
-    if (signal && signal.stopped) throw new Error('Stopped. Files already written stay in the archive folder; your project was not changed.');
-    onProgress && onProgress(++n, work.length, e.name, e.action, doneBytes / total);
-    doneBytes += e.estSize || 1;
     const dir = opts.organize ? path.join(mediaRoot, e.category) : mediaRoot;
     fs.mkdirSync(dir, { recursive: true });
-
-    try {
-      if (e.action === 'sequence') {
-        const sub = path.join(dir, uniqueName(taken, dir, e.seqPrefix + '_seq'));
-        fs.mkdirSync(sub, { recursive: true });
-        const srcDir = path.dirname(e.src);
-        for (const f of e.frames) await fs.promises.copyFile(path.join(srcDir, f), path.join(sub, f));
-        e.dest = path.join(sub, path.basename(e.src));
-        e.finalSize = e.size;
-        e.offsetTicks = 0;
-        e.done = true;
-        continue;
-      }
-
-      const outName = uniqueName(taken, dir, e.name);
-      e.dest = path.join(dir, outName);
-
-      if (e.action === 'trim') {
-        const args = ['-hide_banner', '-nostdin', '-y', '-v', 'error',
-          '-ss', e.trimStart.toFixed(6), '-i', e.src, '-t', (e.trimEnd - e.trimStart).toFixed(6),
-          '-map', '0:v?', '-map', '0:a?', '-c', 'copy', '-map_metadata', '0',
-          '-avoid_negative_ts', 'disabled', e.dest];
-        const r = await run(ff.ffmpeg, args, signal);
-        if (signal && signal.stopped) { try { fs.unlinkSync(e.dest); } catch (x) {} throw new Error('Stopped. Files already written stay in the archive folder; your project was not changed.'); }
-        const check = r.code === 0 ? await probe(ff, e.dest) : null;
-        const expected = e.trimEnd - e.trimStart;
-        // video must start exactly at 0 so Premiere's clip times line up
-        if (!check || !check.duration || check.duration < expected - 1.0 || Math.abs(check.start) > 0.001) {
-          e.note += ' \u00b7 trim failed (' + (r.err.trim().split('\n').pop() || 'bad output') + '), copied whole instead';
-          try { fs.unlinkSync(e.dest); } catch (x) {}
-          e.action = 'copy';
-        } else {
-          e.offsetTicks = Math.round(e.trimStart * TICKS);
-          e.finalSize = fs.statSync(e.dest).size;
-          e.done = true;
-          continue;
-        }
-      }
-
-      await fs.promises.copyFile(e.src, e.dest);
-      e.offsetTicks = 0;
-      e.finalSize = e.size;
-      e.done = true;
-    } catch (err) {
-      if (signal && signal.stopped) throw err;
-      e.error = String(err.message || err);
-      e.done = false;
+    if (e.action === 'sequence') {
+      e.seqDir = path.join(dir, uniqueName(taken, dir, e.seqPrefix + '_seq'));
+      e.dest = path.join(e.seqDir, path.basename(e.src));
+    } else {
+      e.dest = path.join(dir, uniqueName(taken, dir, e.name));
     }
   }
-  onProgress && onProgress(work.length, work.length, '', 'done', 1);
+
+  const queue = work.slice().sort((a, b) => (b.estSize || 0) - (a.estSize || 0));
+  const total = work.reduce((s, e) => s + (e.estSize || 1), 0) || 1;
+  const lanes = Math.max(1, Math.min(6, Number(opts.parallel) || 3));
+  const active = new Map(); // entry -> action label
+  let finished = 0, doneBytes = 0;
+  const tell = (action) => onProgress && onProgress(finished, work.length,
+    Array.from(active.keys()).map((x) => x.name), action, doneBytes / total, Array.from(active.values()));
+
+  async function lane() {
+    while (queue.length) {
+      if (signal && signal.stopped) return;
+      const e = queue.shift();
+      active.set(e, e.action);
+      tell(e.action);
+      try {
+        await packOne(e, ff, signal);
+      } catch (err) {
+        if (signal && signal.stopped) { active.delete(e); return; }
+        e.error = String(err.message || err);
+        e.done = false;
+      }
+      active.delete(e);
+      finished++;
+      doneBytes += e.estSize || 1;
+      tell(e.action);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(lanes, work.length || 1) }, lane));
+  if (signal && signal.stopped) throw new Error(STOPPED);
+  onProgress && onProgress(work.length, work.length, [], 'done', 1, []);
   return plan;
 }
 
@@ -340,4 +378,4 @@ ${rows.map((r) => `<tr><td>${esc(r.file)}<br><code>${esc(r.src)}</code></td><td>
   return { htmlPath, problems, before, after };
 }
 
-export { TICKS, findFFmpeg, probe, buildPlan, summarize, execute, relinkPlan, writeReport, fmtBytes, fmtTime, category };
+export { TICKS, stopAll, findFFmpeg, probe, buildPlan, summarize, execute, relinkPlan, writeReport, fmtBytes, fmtTime, category };

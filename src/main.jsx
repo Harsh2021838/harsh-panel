@@ -20,7 +20,7 @@ import CompVault from "./tools/comp-vault/CompVault.jsx";
 import Pack from "./tools/pack/Pack.jsx";
 import "./styles.css";
 
-const VERSION = "2.26.0";
+const VERSION = "2.27.0";
 
 // The four sections. Add a tool by putting it in a section's `tools` list
 // (or drop a plugin file into /plugins, see plugins/README.md).
