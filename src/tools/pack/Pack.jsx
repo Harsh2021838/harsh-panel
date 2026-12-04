@@ -8,6 +8,7 @@ import { makeHost, nodeRequire, pickFolder } from "../../host.js";
 import { toolDir, lib } from "../../library.js";
 import { Folder, Scissors, Copy, Close, Caret } from "../../icons.jsx";
 import * as E from "./engine.js";
+import useWide from "../useWide.js";
 
 const call = makeHost("pack.jsx", "HarshPack");
 const tidyHost = makeHost("tidy.jsx", "HarshTidy"); // Pack tidies the archive copy's bins with it
@@ -158,6 +159,8 @@ export default function Pack({ report = () => {} }) {
   const [usage, setUsage] = useState(null);
   const [seqOpen, setSeqOpen] = useState(false);
   const [more, setMore] = useState(false);
+  const [planning, setPlanning] = useState(false); // re-working the plan after a setting changed
+  const wide = useWide();
   const [phase, setPhase] = useState("idle"); // idle | analyzing | ready | confirm | packing | done
   const [prog, setProg] = useState({ frac: 0, label: "" });
   const [scan, setScan] = useState(null);   // what Premiere said
@@ -195,10 +198,11 @@ export default function Pack({ report = () => {} }) {
     const sig = { stopped: false };
     if (phase === "analyzing") signal.current = sig;
     const u = E.resolveUsage(scan, chosen);
+    setPlanning(true);
     E.buildPlan(u.items, { ...opts, split, layout, handles, whole }, ff,
       (i, n, name) => { if (live && phase === "analyzing") setProg({ frac: i / n, label: "Looking at " + name + "\u2026" }); }, sig)
-      .then((p) => { if (!live) return; setUsage(u); setPlan(p); setPhase((ph) => (ph === "analyzing" ? "ready" : ph)); })
-      .catch((e) => { if (!live) return; setErr(e.message); setScan(null); setPlan(null); setPhase("idle"); });
+      .then((p) => { if (!live) return; setUsage(u); setPlan(p); setPlanning(false); setPhase((ph) => (ph === "analyzing" ? "ready" : ph)); })
+      .catch((e) => { if (!live) return; setPlanning(false); setErr(e.message); setScan(null); setPlan(null); setPhase("idle"); });
     return () => { live = false; sig.stopped = true; };
   }, [scan, chosen, opts, handles, whole]);
 
@@ -321,7 +325,8 @@ export default function Pack({ report = () => {} }) {
 
   const trimDisabled = !opts.trim;
   return (
-    <div className="tool pack">
+    <div className={"tool pack" + (wide ? " qc-split" : "")}>
+      <div className="qc-left">
       {!ff && (
         <div className="msg warn">
           Pack uses ffmpeg to trim footage without re-encoding. Install it with <b>brew install ffmpeg</b> (or Shutter Encoder), then reopen Pack.{" "}
@@ -329,7 +334,7 @@ export default function Pack({ report = () => {} }) {
         </div>
       )}
 
-      {plan && !editSetup ? (
+      {plan && !editSetup && !wide ? (
         <div className="setup-line">
           <span className="grow trunc" title={dest}>
             {(preset !== "custom" ? PRESETS.find((p) => p.id === preset).name : opts.trim ? "Custom, " + handles + "s handles" : "No trim") + ", " + LAYOUTS.find((l) => l[0] === layout)[1].toLowerCase() + (layout === "studio" ? " folders" : "")
@@ -412,9 +417,12 @@ export default function Pack({ report = () => {} }) {
         {!plan && phase !== "done" && (
           <button className="primary" disabled={busy || !ff} onClick={analyze}>{phase === "analyzing" ? "Analyzing…" : "Analyze project"}</button>
         )}
-        {plan && editSetup && <button className="ghost tight" onClick={() => setEditSetup(false)}>Done</button>}
+        {plan && editSetup && !wide && <button className="ghost tight" onClick={() => setEditSetup(false)}>Done</button>}
       </div>
       )}
+      </div>
+      <div className="qc-right">
+      {wide && !plan && !busy && phase !== "done" && history.length === 0 && <p className="qc-empty">Sizes and the file list show here after you press Analyze project.</p>}
 
       {busy && (
         <div className="pack-run" aria-live="polite">
@@ -436,11 +444,11 @@ export default function Pack({ report = () => {} }) {
       <div aria-live="polite">{err && <p className="msg bad">{err}</p>}</div>
 
       {plan && sum && usage && phase !== "done" && (
-        <section className="summary" aria-label="Analysis">
+        <section className={"summary" + (planning ? " is-updating" : "")} aria-label="Analysis" aria-busy={planning}>
           <div className="score">
             <span className="score-num num ok">{pct(sum.after, sum.before)}<small>%</small></span>
             <div className="score-text">
-              <b>{sum.before - sum.after > 0 ? "~" + E.fmtBytes(sum.before - sum.after) + " smaller" : "Ready to collect"}</b>
+              <b>{planning ? "Updating\u2026" : sum.before - sum.after > 0 ? "~" + E.fmtBytes(sum.before - sum.after) + " smaller" : "Ready to collect"}</b>
               <span>{plural(sum.trim + sum.copy, "file")} from {plural(usage.sequences, "sequence")} {"·"} {plural(usage.clips, "clip")}</span>
             </div>
           </div>
@@ -458,13 +466,13 @@ export default function Pack({ report = () => {} }) {
               {(!allSeqs || opts.clean) && <p className="help">{"In the archive copy only: " + [!allSeqs ? plural(scan.seqs.length - seqIds.length, "unticked sequence") + " removed" : "", opts.clean ? "unused clips removed" : ""].filter(Boolean).join(", ") + "."}</p>}
               <p className="help trunc" title={dest}>{"Into " + shortPath(dest)}</p>
               <div className="inline">
-                <button className="ghost tight strong" onClick={pack}>Pack now</button>
+                <button className="ghost tight strong" disabled={planning} onClick={pack}>Pack now</button>
                 <button className="ghost tight" onClick={() => setPhase("ready")}>Cancel</button>
               </div>
             </div>
           ) : phase === "ready" && (
             <div className="summary-acts">
-              <button className="primary" disabled={!dest || tooBig || !(sum.trim + sum.copy)} onClick={() => setPhase("confirm")}>{!dest ? "Choose a folder first" : sum.trim + sum.copy ? "Pack project" : "Nothing to pack"}</button>
+              <button className="primary" disabled={!dest || tooBig || planning || !(sum.trim + sum.copy)} onClick={() => setPhase("confirm")}>{!dest ? "Choose a folder first" : sum.trim + sum.copy ? "Pack project" : "Nothing to pack"}</button>
               <button className="ghost" onClick={analyze}>Analyze again</button>
             </div>
           )}
@@ -600,6 +608,7 @@ export default function Pack({ report = () => {} }) {
           </ul>
         </section>
       )}
+      </div>
     </div>
   );
 }

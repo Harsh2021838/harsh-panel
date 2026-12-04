@@ -717,3 +717,16 @@ input[type="checkbox"] { accent-color: var(--mark); margin: 0; width: 13px; heig
 .tidy-row .row-head { padding: 7px 2px; cursor: default; }
 .tidy-row .row-head:hover { background: none; }
 .tidy-count { margin-left: 8px; color: var(--ink-3); font-weight: 500; }
+.pack .summary.is-updating .score-num, .pack .summary.is-updating .pack-bars { opacity: 0.45; transition: opacity 0.15s; }
+.pack.qc-split > .qc-left { width: 22rem; }
+.pack.qc-split > .qc-right > .summary:first-child { margin-top: 0; }
+.pack.qc-split .qc-right > .summary { border-top: 0; padding-top: 0; margin-top: 0; }
+.pack-options .pack-handles > .gap-size-label:first-child { min-width: 3.6rem; }
+.pack-options .pack-handles .seg { flex-wrap: wrap; }
+@media (max-width: 320px) {
+  .pack-options .pack-handles > .gap-size-label:last-child:not(:first-child) { display: none; }
+  .pack-options .pack-handles .seg.small button { padding-left: 7px; padding-right: 7px; }
+  .pack-bulk .gap-size-label { min-width: 100%; }
+  .pack-presets { grid-template-columns: 1fr; }
+}
+.tidy { max-width: 40rem; }
