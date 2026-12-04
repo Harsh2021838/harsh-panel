@@ -603,8 +603,9 @@ async function execute(plan, root, opts, ff, onProgress, signal) {
       // by itself. The rest go in one folder.
       const adir = layout === 'studio' ? path.join(D.asset, 'After Effects') : path.join(dir, path.basename(e.dest, path.extname(e.dest)) + ' footage');
       e.aeFiles.forEach((x) => {
-        const near = x.rel ? path.join(dir, x.rel) : '';
-        if (near && !taken.has(near.toLowerCase())) { taken.add(near.toLowerCase()); x.dest = near; x.near = true; }
+        // 01/02/03 layout: every After Effects asset goes in 01_Asset, keeping its sub-folders (Icons/Hero/...)
+        const near = !x.rel ? '' : layout === 'studio' ? path.join(adir, x.rel) : path.join(dir, x.rel);
+        if (near && !taken.has(near.toLowerCase())) { taken.add(near.toLowerCase()); x.dest = near; x.near = layout !== 'studio'; }
         else x.dest = path.join(adir, uniqueName(taken, adir, path.basename(x.path)));
       });
       e.aeDir = adir;
