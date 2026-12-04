@@ -59,6 +59,36 @@ function patchSource(src) {
   return out;
 }
 
+// Sounds prepared outside the panel wait in "<Sound Kit>/Add to library/<Client name>.json" (a list
+// of sounds). They are merged into the library when Sound Kit starts, before it reads the library,
+// so a running panel can never overwrite them. Each file is renamed "….added" once merged.
+function mergeInbox(dir) {
+  if (!fs) return;
+  const inbox = path.join(dir, "Add to library"), libFile = path.join(dir, "library.json");
+  let files = [];
+  try { files = fs.readdirSync(inbox).filter((f) => /\.json$/i.test(f)); } catch (e) { return; }
+  if (!files.length) return;
+  let lib;
+  try { lib = JSON.parse(fs.readFileSync(libFile, "utf8")); } catch (e) { lib = { version: 3, clients: [] }; }
+  if (!lib.clients) lib.clients = [];
+  let changed = false;
+  for (const f of files) {
+    try {
+      const list = JSON.parse(fs.readFileSync(path.join(inbox, f), "utf8"));
+      const name = f.replace(/\.json$/i, "");
+      let c = lib.clients.filter((x) => String(x.name || "").trim().toLowerCase() === name.toLowerCase())[0];
+      if (!c) { c = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7), name, assets: [] }; lib.clients.push(c); }
+      const have = {};
+      (c.assets || (c.assets = [])).forEach((x) => { have[x.kind + "|" + x.name] = true; });
+      list.forEach((x) => { if (x && x.name && x.path && !have[x.kind + "|" + x.name]) { c.assets.push(x); have[x.kind + "|" + x.name] = true; } });
+      lib.activeClient = c.id;
+      changed = true;
+      fs.renameSync(path.join(inbox, f), path.join(inbox, f + ".added"));
+    } catch (e) { console.error("Sound Kit: couldn't add " + f, e); }
+  }
+  if (changed) { try { fs.writeFileSync(libFile, JSON.stringify(lib)); } catch (e) { console.error("Sound Kit: couldn't save the library", e); } }
+}
+
 function askBox(shadow, message, value, withInput, done) {
   const wrap = document.createElement("div");
   wrap.className = "ask";
@@ -253,6 +283,7 @@ export default function SoundKit() {
       try {
         const dir = await toolDir("Sound Kit");
         moveOldLibrary(dir);
+        mergeInbox(dir);
         await loadHostScript().catch((e) => setError(e.message));
         const labels = await readLabels();
         window.__cskLabelsRead = labels;

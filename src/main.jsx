@@ -22,7 +22,7 @@ import Tidy from "./tools/tidy/Tidy.jsx";
 import { Folder as FolderIcon } from "./icons.jsx";
 import "./styles.css";
 
-const VERSION = "2.33.1";
+const VERSION = "2.33.2";
 
 // The four sections. Add a tool by putting it in a section's `tools` list
 // (or drop a plugin file into /plugins, see plugins/README.md).
