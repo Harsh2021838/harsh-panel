@@ -92,6 +92,7 @@ async function probe(ff, file) {
       codec: v ? v.codec_name : null,
       fps,
       hasVideo: !!v,
+      audio: (j.streams || []).filter((s) => s.codec_type === 'audio').map((s) => s.codec_name || ''),
     };
   } catch (e) { return null; }
 }
@@ -134,8 +135,30 @@ function uniqueName(taken, dir, name) {
   return n;
 }
 
+const SPLIT_GAP = 20;  // seconds of unused footage between two uses before the clip is split there
+const SPLIT_PAD = 0.5; // extra tail on each part of a split clip, so the join never touches a used frame
+const MAX_PIECES = 8;
+
+// Used spans -> the few stretches worth keeping. Uses closer than SPLIT_GAP (after handles) stay together.
+function groupSpans(spans, handles) {
+  const sorted = spans.map((x) => [Math.min(x[0], x[1]), Math.max(x[0], x[1])]).sort((a, b) => a[0] - b[0]);
+  const out = [];
+  for (const sp of sorted) {
+    const last = out[out.length - 1];
+    if (last && sp[0] - last[1] < SPLIT_GAP + 2 * handles) last[1] = Math.max(last[1], sp[1]);
+    else out.push([sp[0], sp[1]]);
+  }
+  while (out.length > MAX_PIECES) { // too many parts: close the smallest gaps
+    let k = 1;
+    for (let i = 2; i < out.length; i++) if (out[i][0] - out[i - 1][1] < out[k][0] - out[k - 1][1]) k = i;
+    out[k - 1][1] = out[k][1];
+    out.splice(k, 1);
+  }
+  return out;
+}
+
 /**
- * items: [{name, path, bin, offline, used:{min,max,count,seqs}|null}] from host.jsx
+ * items: [{name, path, bin, offline, used:{min,max,count,seqs,spans}|null}] from host.jsx
  * opts: {handles, trim, organize, includeUnused}
  */
 async function buildPlan(items, opts, ff, onProgress, signal) {
@@ -148,7 +171,7 @@ async function buildPlan(items, opts, ff, onProgress, signal) {
     g.offline = g.offline || it.offline;
     if (it.used) {
       if (!g.used) g.used = { min: it.used.min, max: it.used.max, count: 0, seqs: [], spans: [] };
-      if (it.used.spans) g.used.spans = g.used.spans.concat(it.used.spans).slice(0, 80);
+      if (it.used.spans) g.used.spans = g.used.spans.concat(it.used.spans);
       g.used.min = Math.min(g.used.min, it.used.min);
       g.used.max = Math.max(g.used.max, it.used.max);
       g.used.count += it.used.count;
@@ -190,17 +213,30 @@ async function buildPlan(items, opts, ff, onProgress, signal) {
     e.info = info;
     e.duration = info.duration;
     const h = Math.max(0, Number(opts.handles) || 0);
-    const want0 = Math.max(0, g.used.min - h);
-    const want1 = Math.min(info.duration, g.used.max + h);
-    const kf = await keyframeBefore(ff, g.path, info, want0);
-    const keep = want1 - kf;
-    e.keepStart = kf; e.keepEnd = want1;
+    const spans = g.used.spans && g.used.spans.length ? g.used.spans : [[g.used.min, g.used.max]];
+    const pcm = info.audio.filter((c) => c.indexOf('pcm_') === 0).length;
+    const canSplit = opts.split !== false && (pcm === 0 || pcm === info.audio.length);
+    const groups = canSplit ? groupSpans(spans, h) : [[g.used.min, g.used.max]];
+    // each piece starts on the keyframe at or before its first used frame (minus handles)
+    const pieces = [];
+    for (const [a, b] of groups) {
+      const start = await keyframeBefore(ff, g.path, info, Math.max(0, a - h));
+      const end = Math.min(info.duration, b + h + (groups.length > 1 ? SPLIT_PAD : 0));
+      const last = pieces[pieces.length - 1];
+      if (last && start <= last.end + 1) last.end = Math.max(last.end, end);
+      else pieces.push({ start, end });
+    }
+    const keep = pieces.reduce((t, x) => t + (x.end - x.start), 0);
+    e.keepStart = pieces[0].start; e.keepEnd = pieces[pieces.length - 1].end;
     if (keep / info.duration > 0.85) { e.note = 'Uses ' + Math.round(keep / info.duration * 100) + '% of the clip, copied whole'; continue; }
     e.action = 'trim';
-    e.trimStart = kf;
-    e.trimEnd = want1;
+    e.pieces = pieces;
+    e.trimStart = pieces[0].start;
+    e.trimEnd = pieces[pieces.length - 1].end;
     e.estSize = Math.round(e.size * keep / info.duration);
-    e.note = 'Keeps ' + fmtTime(kf) + ' \u2013 ' + fmtTime(want1) + ' of ' + fmtTime(info.duration);
+    e.note = pieces.length > 1
+      ? 'Keeps ' + pieces.length + ' parts (' + fmtTime(keep) + ' of ' + fmtTime(info.duration) + '), joined into one file'
+      : 'Keeps ' + fmtTime(pieces[0].start) + ' \u2013 ' + fmtTime(pieces[0].end) + ' of ' + fmtTime(info.duration);
   }
   return plan;
 }
@@ -227,6 +263,96 @@ function stopAll(signal) {
   if (signal.children) signal.children.forEach((p) => { try { p.kill('SIGTERM'); } catch (e) {} });
 }
 
+// One decoded frame, as a checksum. `t` is seconds from the start of the file.
+async function frameHash(ff, file, t) {
+  const r = await run(ff.ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-ss', Math.max(0, t).toFixed(6), '-i', file,
+    '-an', '-frames:v', '1', '-vf', 'scale=96:-2', '-pix_fmt', 'rgb24', '-f', 'md5', '-']);
+  const m = /MD5=([0-9a-f]+)/.exec(r.out);
+  return m ? m[1] : null;
+}
+
+function cutArgs(src, start, len, dest, videoOnly) {
+  return ['-hide_banner', '-nostdin', '-y', '-v', 'error',
+    '-ss', start.toFixed(6), '-i', src, '-t', len.toFixed(6)]
+    .concat(videoOnly ? ['-map', '0:v:0'] : ['-map', '0:v?', '-map', '0:a?'])
+    .concat(['-c', 'copy', '-map_metadata', '0', '-avoid_negative_ts', 'disabled', dest]);
+}
+
+// Trim one stretch. Resolves to its video duration, or throws with the reason.
+async function cutPiece(e, piece, dest, ff, signal, videoOnly) {
+  const r = await run(ff.ffmpeg, cutArgs(e.src, piece.start, piece.end - piece.start, dest, videoOnly), signal);
+  if (signal && signal.stopped) throw new Error(STOPPED);
+  const check = r.code === 0 ? await probe(ff, dest) : null;
+  // video must start exactly at 0 so Premiere's clip times line up
+  if (!check || !check.duration || check.duration < (piece.end - piece.start) - 1.0 || Math.abs(check.start) > 0.001) {
+    throw new Error(r.err.trim().split('\n').pop() || 'bad output');
+  }
+  return check.duration;
+}
+
+// Trim e into e.dest. One part: a straight cut. Several parts: cut the picture of each part, join
+// those, lay the sound for the same stretches underneath (taken straight from the original so it
+// stays in sync), then check a frame from every part against the original before trusting it.
+async function trimFile(e, ff, signal) {
+  const pieces = e.pieces && e.pieces.length ? e.pieces : [{ start: e.trimStart, end: e.trimEnd }];
+  e._parts = [];
+  try {
+    if (pieces.length === 1) {
+      await cutPiece(e, pieces[0], e.dest, ff, signal);
+      e.map = [{ start: pieces[0].start, end: pieces[0].end, at: 0 }];
+      return;
+    }
+    const ex = path.extname(e.dest), stem = e.dest.slice(0, -ex.length || undefined);
+    const map = [];
+    let at = 0;
+    for (let i = 0; i < pieces.length; i++) {
+      const part = stem + '.part' + (i + 1) + ex;
+      e._parts.push(part);
+      const dur = await cutPiece(e, pieces[i], part, ff, signal, true);
+      map.push({ start: pieces[i].start, end: pieces[i].end, at });
+      at += dur;
+      pieces[i]._dur = dur;
+    }
+    const list = stem + '.parts.txt', alist = stem + '.parts-a.txt';
+    const q = (p) => "'" + p.replace(/'/g, "'\\''") + "'";
+    fs.writeFileSync(list, 'ffconcat version 1.0\n' + pieces.map((x, i) => 'file ' + q(e._parts[i]) + '\nduration ' + x._dur.toFixed(6)).join('\n') + '\n');
+    fs.writeFileSync(alist, 'ffconcat version 1.0\n' + pieces.map((x) => 'file ' + q(e.src) + '\ninpoint ' + x.start.toFixed(6) + '\noutpoint ' + (x.start + x._dur).toFixed(6)).join('\n') + '\n');
+    e._parts.push(list, alist);
+    const head = ['-hide_banner', '-nostdin', '-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', list];
+    const audio = (e.info && e.info.audio) || [];
+    let args;
+    if (audio.length && audio[0].indexOf('pcm_') === 0) {
+      // Uncompressed sound has no per-packet timing, so it is rebuilt sample for sample (same
+      // PCM format, nothing lost) to keep every part exactly in sync.
+      args = head.slice();
+      pieces.forEach((x) => { args.push('-ss', x.start.toFixed(6), '-t', x._dur.toFixed(6), '-i', e.src); });
+      const fc = audio.map((c, j) => pieces.map((x, i) => '[' + (i + 1) + ':a:' + j + ']').join('') + 'concat=n=' + pieces.length + ':v=0:a=1[a' + j + ']').join(';');
+      args.push('-filter_complex', fc, '-map', '0:v:0');
+      audio.forEach((c, j) => { args.push('-map', '[a' + j + ']', '-c:a:' + j, c); });
+      args.push('-c:v', 'copy', '-avoid_negative_ts', 'disabled', e.dest);
+    } else {
+      args = head.concat(['-f', 'concat', '-safe', '0', '-i', alist,
+        '-map', '0:v:0', '-map', '1:a?', '-c', 'copy', '-copyts', '-avoid_negative_ts', 'disabled', e.dest]);
+    }
+    const r = await run(ff.ffmpeg, args, signal);
+    if (signal && signal.stopped) throw new Error(STOPPED);
+    const check = r.code === 0 ? await probe(ff, e.dest) : null;
+    if (!check || Math.abs(check.start) > 0.001 || check.duration < at - 1.0) throw new Error(r.err.trim().split('\n').pop() || 'join failed');
+    // proof: a frame from the middle of every part must be the same picture in both files
+    const fd = e.info && e.info.fps ? 1 / e.info.fps : 0.04;
+    for (const m of map) {
+      const mid = m.start + Math.floor(((m.end - m.start) / 2) / fd) * fd + fd / 2;
+      const [x, y] = await Promise.all([frameHash(ff, e.src, mid), frameHash(ff, e.dest, mid - m.start + m.at)]);
+      if (signal && signal.stopped) throw new Error(STOPPED);
+      if (!x || x !== y) throw new Error('joined file did not match the original');
+    }
+    e.map = map;
+  } finally {
+    for (const p of e._parts) { try { fs.unlinkSync(p); } catch (x) {} }
+    e._parts = [];
+  }
+}
+
 // One file: trim (falls back to a whole copy if the trim isn't clean), copy, or copy an image sequence.
 async function packOne(e, ff, signal) {
   if (e.action === 'sequence') {
@@ -237,39 +363,46 @@ async function packOne(e, ff, signal) {
       await fs.promises.copyFile(path.join(srcDir, f), path.join(e.seqDir, f));
     }
     e.finalSize = e.size;
-    e.offsetTicks = 0;
     e.done = true;
     return;
   }
   if (e.action === 'trim') {
-    const args = ['-hide_banner', '-nostdin', '-y', '-v', 'error',
-      '-ss', e.trimStart.toFixed(6), '-i', e.src, '-t', (e.trimEnd - e.trimStart).toFixed(6),
-      '-map', '0:v?', '-map', '0:a?', '-c', 'copy', '-map_metadata', '0',
-      '-avoid_negative_ts', 'disabled', e.dest];
-    const r = await run(ff.ffmpeg, args, signal);
-    if (signal && signal.stopped) { try { fs.unlinkSync(e.dest); } catch (x) {} throw new Error(STOPPED); }
-    const check = r.code === 0 ? await probe(ff, e.dest) : null;
-    const expected = e.trimEnd - e.trimStart;
-    // video must start exactly at 0 so Premiere's clip times line up
-    if (check && check.duration && check.duration >= expected - 1.0 && Math.abs(check.start) <= 0.001) {
-      e.offsetTicks = Math.round(e.trimStart * TICKS);
+    try {
+      await trimFile(e, ff, signal);
       e.finalSize = fs.statSync(e.dest).size;
       e.done = true;
       return;
+    } catch (err) {
+      try { fs.unlinkSync(e.dest); } catch (x) {}
+      if (signal && signal.stopped) throw err;
+      e.note += ' · trim failed (' + String(err.message || err) + '), copied whole instead';
+      e.action = 'copy';
+      e.map = null;
     }
-    e.note += ' \u00b7 trim failed (' + (r.err.trim().split('\n').pop() || 'bad output') + '), copied whole instead';
-    try { fs.unlinkSync(e.dest); } catch (x) {}
-    e.action = 'copy';
   }
   await fs.promises.copyFile(e.src, e.dest);
-  e.offsetTicks = 0;
   e.finalSize = e.size;
   e.done = true;
 }
 
+function sizeOf(p) { try { return fs.statSync(p).size; } catch (e) { return 0; } }
+
+/** Free bytes on the drive that holds `dir`, or null if it can't be read. */
+function freeSpace(dir) {
+  try {
+    if (fs.statfsSync) { const st = fs.statfsSync(dir); return Number(st.bavail) * Number(st.bsize); }
+  } catch (e) {}
+  try {
+    if (process.platform === 'win32') return null;
+    const out = cp.execFileSync('df', ['-Pk', dir], { encoding: 'utf8' }).trim().split('\n').pop().trim().split(/\s+/);
+    const kb = Number(out[3]);
+    return isFinite(kb) ? kb * 1024 : null;
+  } catch (e) { return null; }
+}
+
 /**
  * Pack every file, `opts.parallel` at a time (default 3). Biggest files start first so the slow
- * ones overlap. onProgress(done, total, activeNames, lastAction, fraction).
+ * ones overlap. onProgress({done, total, active:[{name, action}], frac, bytes, bytesTotal, speed, eta}).
  */
 async function execute(plan, root, opts, ff, onProgress, signal) {
   const mediaRoot = path.join(root, 'Media');
@@ -291,16 +424,44 @@ async function execute(plan, root, opts, ff, onProgress, signal) {
   const queue = work.slice().sort((a, b) => (b.estSize || 0) - (a.estSize || 0));
   const total = work.reduce((s, e) => s + (e.estSize || 1), 0) || 1;
   const lanes = Math.max(1, Math.min(6, Number(opts.parallel) || 3));
-  const active = new Map(); // entry -> action label
-  let finished = 0, doneBytes = 0;
-  const tell = (action) => onProgress && onProgress(finished, work.length,
-    Array.from(active.keys()).map((x) => x.name), action, doneBytes / total, Array.from(active.values()));
+  const active = new Set();
+  const t0 = Date.now();
+  let finished = 0, doneBytes = 0, speed = 0, lastB = 0, lastT = t0;
+
+  // bytes written so far: finished files plus whatever the running ones have on disk
+  function written() {
+    let b = doneBytes;
+    active.forEach((e) => {
+      let n = e.action === 'sequence' ? 0 : sizeOf(e.dest);
+      (e._parts || []).forEach((p) => { n += sizeOf(p); });
+      b += Math.min(n, (e.estSize || 1) * 0.98);
+    });
+    return Math.min(b, total);
+  }
+  function tell(last) {
+    if (!onProgress) return;
+    const now = Date.now(), b = written();
+    if (now - lastT >= 900) {
+      const inst = Math.max(0, b - lastB) / ((now - lastT) / 1000);
+      speed = speed ? speed * 0.6 + inst * 0.4 : inst;
+      lastB = b; lastT = now;
+    }
+    const avg = b / Math.max(0.5, (now - t0) / 1000);
+    const rate = speed || avg;
+    onProgress({
+      done: finished, total: work.length, last,
+      active: Array.from(active).map((e) => ({ name: e.name, action: e.action })),
+      frac: b / total, bytes: b, bytesTotal: total, speed: rate,
+      eta: rate > 0 && now - t0 > 2500 ? (total - b) / rate : null,
+    });
+  }
+  const timer = setInterval(() => tell(null), 500);
 
   async function lane() {
     while (queue.length) {
       if (signal && signal.stopped) return;
       const e = queue.shift();
-      active.set(e, e.action);
+      active.add(e);
       tell(e.action);
       try {
         await packOne(e, ff, signal);
@@ -315,14 +476,46 @@ async function execute(plan, root, opts, ff, onProgress, signal) {
       tell(e.action);
     }
   }
-  await Promise.all(Array.from({ length: Math.min(lanes, work.length || 1) }, lane));
+  try {
+    await Promise.all(Array.from({ length: Math.min(lanes, work.length || 1) }, lane));
+  } finally { clearInterval(timer); }
   if (signal && signal.stopped) throw new Error(STOPPED);
-  onProgress && onProgress(work.length, work.length, [], 'done', 1, []);
+  onProgress && onProgress({ done: work.length, total: work.length, last: 'done', active: [], frac: 1, bytes: total, bytesTotal: total, speed: 0, eta: 0 });
   return plan;
 }
 
+// ---------- thumbnails ----------
+const THUMB_EXT = EXT.video.concat(['png', 'jpg', 'jpeg', 'tif', 'tiff', 'gif', 'bmp', 'webp']);
+function hashStr(str) { let h = 5381; for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0; return h.toString(36); }
+let thumbBusy = 0;
+const thumbWait = [];
+/** A small JPEG of the clip (a frame from its first used part). Resolves to a file path, or null. */
+async function thumb(ff, e) {
+  if (!ff || !THUMB_EXT.includes(ext(e.src)) || e.action === 'missing') return null;
+  const dir = path.join(os.tmpdir(), 'frameshift-pack-thumbs');
+  const out = path.join(dir, hashStr(e.src + '|' + e.size) + '.jpg');
+  if (fs.existsSync(out)) return out;
+  if (thumbBusy >= 2) await new Promise((res) => thumbWait.push(res));
+  thumbBusy++;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const t = e.category === 'Footage' ? (e.used ? e.used.min + 0.5 : 1) : 0;
+    const r = await run(ff.ffmpeg, ['-hide_banner', '-nostdin', '-y', '-v', 'error', '-ss', t.toFixed(3), '-i', e.src,
+      '-an', '-frames:v', '1', '-vf', 'scale=160:-2', '-q:v', '6', out]);
+    return r.code === 0 && fs.existsSync(out) ? out : null;
+  } catch (x) { return null; } finally {
+    thumbBusy--;
+    const next = thumbWait.shift();
+    if (next) next();
+  }
+}
+
 function relinkPlan(plan) {
-  return plan.filter((e) => e.done).map((e) => ({ orig: e.src, newPath: e.dest, offsetTicks: e.offsetTicks || 0 }));
+  // pieces: source range [a, b] (ticks) now lives `off` ticks earlier in the archived file
+  return plan.filter((e) => e.done).map((e) => ({
+    orig: e.src, newPath: e.dest,
+    pieces: (e.map || []).map((m) => ({ a: Math.round(m.start * TICKS), b: Math.round(m.end * TICKS), off: Math.round((m.start - m.at) * TICKS) })),
+  }));
 }
 
 // ---------- report ----------
@@ -378,4 +571,4 @@ ${rows.map((r) => `<tr><td>${esc(r.file)}<br><code>${esc(r.src)}</code></td><td>
   return { htmlPath, problems, before, after };
 }
 
-export { TICKS, stopAll, findFFmpeg, probe, buildPlan, summarize, execute, relinkPlan, writeReport, fmtBytes, fmtTime, category };
+export { TICKS, stopAll, freeSpace, thumb, findFFmpeg, probe, buildPlan, summarize, execute, relinkPlan, writeReport, fmtBytes, fmtTime, category };

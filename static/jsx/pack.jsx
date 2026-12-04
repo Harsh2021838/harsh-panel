@@ -38,6 +38,28 @@
     function makeTime(ticks) { var t = new Time(); t.ticks = String(Math.round(ticks)); return t; }
     function fileName(p) { return p ? new File(p).name : ""; }
 
+    // Overlapping or touching uses become one span, so the list stays short and complete.
+    function mergeSpans(spans) {
+        spans.sort(function (x, y) { return x[0] - y[0]; });
+        var out = [];
+        for (var i = 0; i < spans.length; i++) {
+            var last = out.length ? out[out.length - 1] : null;
+            if (last && spans[i][0] <= last[1] + 0.5) { if (spans[i][1] > last[1]) last[1] = spans[i][1]; }
+            else out.push([spans[i][0], spans[i][1]]);
+        }
+        return out;
+    }
+
+    // The part of a trimmed file that holds this clip's in..out, or null.
+    function pieceFor(e, inT, outT) {
+        var tol = 25401600000; // a tenth of a second, in ticks
+        var lo = Math.min(inT, outT), hi = Math.max(inT, outT);
+        for (var i = 0; i < e.pieces.length; i++) {
+            if (lo >= e.pieces[i].a - tol && hi <= e.pieces[i].b + tol) return e.pieces[i];
+        }
+        return null;
+    }
+
     function walk(item, bin, out) {
         for (var i = 0; i < item.children.numItems; i++) {
             var c = item.children[i];
@@ -81,7 +103,7 @@
             if (hi > u.max) u.max = hi;
             u.count++;
             u.seqs[seq.name] = true;
-            if (u.spans.length < 60) u.spans.push([lo, hi]);
+            u.spans.push([lo, hi]);
         });
         var items = [];
         for (var i = 0; i < list.length; i++) {
@@ -93,7 +115,7 @@
             if (u2) {
                 var names = [];
                 for (var n in u2.seqs) if (u2.seqs.hasOwnProperty(n)) names.push(n);
-                used = { min: u2.min, max: u2.max, count: u2.count, seqs: names, spans: u2.spans };
+                used = { min: u2.min, max: u2.max, count: u2.count, seqs: names, spans: mergeSpans(u2.spans) };
             }
             items.push({ name: it.name, path: p2, bin: list[i].bin, offline: off, used: used });
         }
@@ -123,8 +145,11 @@
         // 1) clips on trimmed files: shift in/out by the trim offset, keep their place on the timeline
         eachClip(proj, function (clip, seq, track) {
             var e = byOrig[mediaPath(clip.projectItem)];
-            if (!e || !e.offsetTicks) return;
-            var off = Number(e.offsetTicks);
+            if (!e || !e.pieces || !e.pieces.length) return;
+            var pc = pieceFor(e, Number(clip.inPoint.ticks), Number(clip.outPoint.ticks));
+            if (!pc) { res.adjustFailed.push({ seq: seq.name, track: track, clip: clip.name, reason: "uses a part of the file that wasn't kept" }); return; }
+            var off = Number(pc.off);
+            if (!off) return;
             var st = Number(clip.start.ticks), en = Number(clip.end.ticks);
             var ni = Number(clip.inPoint.ticks) - off, no = Number(clip.outPoint.ticks) - off;
             try {
@@ -152,7 +177,7 @@
             try {
                 if (it.canChangeMediaPath() && it.changeMediaPath(e3.newPath, true)) {
                     res.relinked++;
-                    if (e3.offsetTicks) { try { it.clearInPoint(); it.clearOutPoint(); } catch (e4) {} }
+                    if (e3.pieces && e3.pieces.length) { try { it.clearInPoint(); it.clearOutPoint(); } catch (e4) {} }
                 } else res.relinkFailed.push({ name: it.name, path: e3.orig });
             } catch (e5) {
                 res.relinkFailed.push({ name: it.name, path: e3.orig, reason: String(e5.message || e5) });
@@ -172,7 +197,7 @@
     api.info = function () { return { project: app.project ? app.project.name : "", path: app.project ? app.project.path : "" }; };
 
     $.HarshPack = {
-        version: 1,
+        version: 2,
         call: function (name, arg) {
             try {
                 if (!api[name]) throw new Error("Unknown command: " + name);
