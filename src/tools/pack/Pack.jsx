@@ -20,20 +20,40 @@ const pct = (a, b) => (b ? Math.max(0, Math.round((1 - a / b) * 100)) : 0);
 
 const HANDLES = [0, 2, 5, 10];
 const LANES = [1, 2, 3, 4];
+// One choice sets trim, split, handles and B-roll together. Everything else lives under More options.
+const PRESETS = [
+  { id: "archive", name: "Smallest", help: "For archiving. Keeps only what your sequences use, plus 5 s handles.", set: { trim: true, split: "far", wholeBroll: false }, handles: 5 },
+  { id: "share", name: "Share to edit", help: "For another editor. B-roll stays whole so its timing can still change; the rest keeps 10 s handles.", set: { trim: true, split: "off", wholeBroll: true }, handles: 10 },
+  { id: "copy", name: "Copy whole", help: "Nothing is trimmed. Collects every used file and relinks a copy of the project.", set: { trim: false, split: "far", wholeBroll: false }, handles: 5 },
+];
+const SPLITS = [["off", "Off"], ["far", "Far apart"], ["tight", "Every use"]];
+const LAYOUTS = [["type", "By type"], ["bins", "Bins"], ["disk", "Disk"], ["flat", "Flat"]];
+const LAYOUT_HELP = {
+  type: "Footage, Audio, Graphics and After Effects folders.",
+  bins: "Same folders as your bins in the Project panel.",
+  disk: "Same folders the files are in on disk now.",
+  flat: "Everything in one Media folder.",
+};
 const FILTERS = [
   ["all", "All"],
   ["trim", "Trimmed"],
   ["copy", "Copied"],
+  ["whole", "Kept whole"],
+  ["broll", "B-roll"],
   ["missing", "Missing"],
   ["skip", "Not packed"],
 ];
+// B-roll: footage that only ever sits above V1
+const isBroll = (e) => e.category === "Footage" && !!e.used && (e.used.tracks || []).some((t) => t.charAt(0) === "V") && (e.used.tracks || []).indexOf("V1") < 0;
+const splitOf = (o) => (o.split === false ? "off" : o.split === true || o.split == null ? "far" : o.split);
+const layoutOf = (o) => o.layout || (o.organize === false ? "flat" : "type");
 const ACTION_LABEL = { trim: "Trim", copy: "Copy", sequence: "Copy", missing: "Missing", skip: "Not packed" };
 const TAG_CLASS = { Footage: "video", Audio: "music", Graphics: "mogrt", "After Effects": "ae", Other: "" };
 const GROUPS = ["Footage", "Audio", "Graphics", "After Effects", "Other"];
 const ORDER = { missing: 0, trim: 1, copy: 2, sequence: 2, skip: 3 };
 const fmtLeft = (sec) => (sec < 50 ? "under a minute left" : sec < 3300 ? "about " + Math.round(sec / 60) + " min left" : "about " + (sec / 3600).toFixed(1) + " h left");
 const afterSize = (e) => (e.done ? e.finalSize : e.action === "missing" || e.action === "skip" ? null : e.estSize);
-const inFilter = (e, f) => f === "all" || (f === "copy" ? e.action === "copy" || e.action === "sequence" : e.action === f);
+const inFilter = (e, f) => f === "all" || (f === "copy" ? e.action === "copy" || e.action === "sequence" : f === "whole" ? !!e.whole : f === "broll" ? isBroll(e) : e.action === f);
 
 function stamp() {
   const d = new Date(), p = (n) => String(n).padStart(2, "0");
@@ -87,11 +107,12 @@ function Thumb({ e, ff, err }) {
   );
 }
 
-function FileRow({ e, ff, open, toggle }) {
+function FileRow({ e, ff, open, toggle, setWhole, locked }) {
   const err = e.error || (e.done === false && e.action !== "missing" && e.action !== "skip");
   const after = afterSize(e);
   return (
     <li className={"row pack-row" + (open ? " open" : "") + (e.action === "skip" ? " done" : "")}>
+      <div className="pack-rowline">
       <button className="row-head" onClick={toggle} aria-expanded={open}>
         <Thumb e={e} ff={ff} err={err} />
         <span className="row-main">
@@ -104,6 +125,12 @@ function FileRow({ e, ff, open, toggle }) {
           {e.pieces && e.pieces.length > 1 && e.action === "trim" && <span className="row-where"><span>{e.pieces.length + " parts, joined"}</span></span>}
         </span>
       </button>
+      {e.canTrim && !e.done && (
+        <button className={"pack-mode" + (e.whole ? " whole" : "")} disabled={locked} aria-pressed={!!e.whole}
+          title={e.whole ? "Kept whole: its timing can still be changed. Click to trim it." : "Trimmed to what's used. Click to keep the whole clip."}
+          onClick={() => setWhole([e.src], !e.whole)}>{e.whole ? "Whole" : "Trim"}</button>
+      )}
+      </div>
       {open && (
         <div className="row-body pack-detail">
           {(e.error || e.note) && <p className={e.error ? "msg bad" : "help"}>{e.error || e.note}</p>}
@@ -122,7 +149,12 @@ export default function Pack({ report = () => {} }) {
   const [dest, setDest] = useState(() => lsGet("dest", ""));
   const [handles, setHandles] = useState(() => lsGet("handles", 5));
   const [lanes, setLanes] = useState(() => lsGet("lanes", 3));
-  const [opts, setOpts] = useState(() => lsGet("opts", { trim: true, organize: true, includeUnused: false }));
+  const [opts, setOpts] = useState(() => lsGet("opts", { trim: true, includeUnused: false }));
+  const [chosen, setChosen] = useState(null);   // sequence ids to pack; null = all
+  const [whole, setWholeMap] = useState({});    // clips the user wants untrimmed, by path
+  const [usage, setUsage] = useState(null);
+  const [seqOpen, setSeqOpen] = useState(false);
+  const [more, setMore] = useState(false);
   const [phase, setPhase] = useState("idle"); // idle | analyzing | ready | confirm | packing | done
   const [prog, setProg] = useState({ frac: 0, label: "" });
   const [scan, setScan] = useState(null);   // what Premiere said
@@ -147,8 +179,39 @@ export default function Pack({ report = () => {} }) {
   useEffect(() => { report(busy ? { running: true } : null); }, [busy]);
   useEffect(() => { readHistory().then(setHistory).catch(() => {}); }, []);
 
-  // Changing a setting makes the analysis stale.
-  const change = (fn) => { fn(); if (phase === "ready" || phase === "confirm") { setPhase("idle"); setPlan(null); setEditSetup(false); } };
+  // Settings can change after Analyze: the plan below is rebuilt from what Premiere already told us.
+  const change = (fn) => { fn(); if (phase === "confirm") setPhase("ready"); };
+  const setOpt = (k, v) => change(() => setOpts({ ...opts, [k]: v }));
+  const split = splitOf(opts), layout = layoutOf(opts);
+  const preset = !opts.trim ? "copy" : (PRESETS.find((p) => p.id !== "copy" && p.set.split === split && !!p.set.wholeBroll === !!opts.wholeBroll && p.handles === handles) || { id: "custom" }).id;
+  const applyPreset = (p) => change(() => { setOpts({ ...opts, ...p.set }); setHandles(p.handles); });
+
+  useEffect(() => {
+    if (!scan || !ff || phase === "packing" || phase === "done") return undefined;
+    let live = true;
+    const sig = { stopped: false };
+    if (phase === "analyzing") signal.current = sig;
+    const u = E.resolveUsage(scan, chosen);
+    E.buildPlan(u.items, { ...opts, split, layout, handles, whole }, ff,
+      (i, n, name) => { if (live && phase === "analyzing") setProg({ frac: i / n, label: "Looking at " + name + "\u2026" }); }, sig)
+      .then((p) => { if (!live) return; setUsage(u); setPlan(p); setPhase((ph) => (ph === "analyzing" ? "ready" : ph)); })
+      .catch((e) => { if (!live) return; setErr(e.message); setScan(null); setPlan(null); setPhase("idle"); });
+    return () => { live = false; sig.stopped = true; };
+  }, [scan, chosen, opts, handles, whole]);
+
+  // Trim / keep-whole choices are remembered per project.
+  function setWhole(paths, on) {
+    const next = { ...whole };
+    paths.forEach((p) => { next[p] = !!on; });
+    change(() => setWholeMap(next));
+    if (scan) { const all = lsGet("whole", {}); all[scan.projectPath] = next; lsSet("whole", all); }
+  }
+  const seqIds = usage ? usage.ids : [];
+  const allSeqs = !scan || !usage || usage.ids.length === scan.seqs.length;
+  function toggleSeq(id) {
+    const base = chosen || scan.seqs.map((q) => q.id);
+    change(() => setChosen(base.indexOf(id) >= 0 ? base.filter((x) => x !== id) : base.concat([id])));
+  }
 
   const sum = useMemo(() => (plan ? E.summarize(plan) : null), [plan]);
   const counts = useMemo(() => {
@@ -167,6 +230,7 @@ export default function Pack({ report = () => {} }) {
     }).filter((g) => g.rows.length);
   }, [plan, filter, q]);
   const rowCount = groups.reduce((t, g) => t + g.rows.length, 0);
+  const shownTrimmable = useMemo(() => [].concat(...groups.map((g) => g.rows)).filter((e) => e.canTrim), [groups]);
   const free = useMemo(() => (plan && dest ? E.freeSpace(dest) : null), [plan, dest, phase]);
   const tooBig = phase !== "done" && free != null && sum && sum.after * 1.02 > free;
 
@@ -186,24 +250,19 @@ export default function Pack({ report = () => {} }) {
   }
 
   async function analyze() {
-    setErr(""); setResult(null); setPlan(null); setOpenRow(null); setShown(120); setFilter("all"); setEditSetup(false); setQ("");
+    setErr(""); setResult(null); setPlan(null); setUsage(null); setScan(null); setOpenRow(null); setShown(120); setFilter("all"); setEditSetup(false); setQ(""); setChosen(null);
     if (!ff) { setErr("Pack needs ffmpeg to trim footage. Install it (brew install ffmpeg) or pick one, then try again."); return; }
     setPhase("analyzing"); t0.current = Date.now();
-    signal.current = { stopped: false };
-    setProg({ frac: 0, label: "Reading the project…" });
+    setProg({ frac: 0, label: "Reading the project\u2026" });
     try {
       const s = await call("analyze");
-      setScan(s);
       if (!s.items.length) throw new Error("This project has no media files to pack.");
-      const p = await E.buildPlan(s.items, { ...opts, handles }, ff,
-        (i, n, name) => setProg({ frac: i / n, label: "Looking at " + name + "…" }), signal.current);
-      setPlan(p);
-      setPhase("ready");
+      setWholeMap(lsGet("whole", {})[s.projectPath] || {});
+      setScan(s); // the effect above builds the plan
     } catch (e) {
       setErr(e.message);
       setPhase("idle");
     }
-    signal.current = null;
   }
 
   async function pack() {
@@ -213,7 +272,7 @@ export default function Pack({ report = () => {} }) {
     signal.current = { stopped: false };
     const projName = String(scan.projectName || "Project").replace(/\.prproj$/i, "");
     const root = path.join(dest, projName.replace(/[\/\\:*?"<>|]/g, "-") + "_Archive_" + stamp());
-    const o = { ...opts, handles, parallel: lanes };
+    const o = { ...opts, split, layout, handles, parallel: lanes };
     try {
       fs.mkdirSync(path.join(root, "Project"), { recursive: true });
       const work = plan.map((e) => ({ ...e }));
@@ -231,7 +290,7 @@ export default function Pack({ report = () => {} }) {
       fs.writeFileSync(planFile, JSON.stringify(E.relinkPlan(work)));
       const newProject = path.join(root, "Project", projName + "_Archive.prproj");
       let res;
-      try { res = await call("pack", { planFile, newProject, expectProject: scan.projectPath }); }
+      try { res = await call("pack", { planFile, newProject, expectProject: scan.projectPath, keepSeqs: allSeqs ? [] : seqIds, clean: !!opts.clean }); }
       catch (e) { res = { error: e.message, adjusted: 0, relinked: 0, adjustFailed: [], relinkFailed: [] }; }
       try { fs.unlinkSync(planFile); } catch (e) {}
 
@@ -248,6 +307,7 @@ export default function Pack({ report = () => {} }) {
     }
     signal.current = null;
   }
+  function reset() { setPhase("idle"); setPlan(null); setResult(null); setScan(null); setUsage(null); }
 
   async function backToOriginal() {
     try { await call("openProject", { path: result.original }); } catch (e) { setErr(e.message); }
@@ -266,7 +326,8 @@ export default function Pack({ report = () => {} }) {
       {plan && !editSetup ? (
         <div className="setup-line">
           <span className="grow trunc" title={dest}>
-            {(opts.trim ? handles + "s handles" + (opts.split !== false ? ", split" : "") : "No trim") + (opts.organize ? ", sorted" : "") + (opts.includeUnused ? ", + unused" : "") + ", " + lanes + " at once" + " → " + (dest ? path.basename(dest) : "no folder")}
+            {(preset !== "custom" ? PRESETS.find((p) => p.id === preset).name : opts.trim ? "Custom, " + handles + "s handles" : "No trim") + ", " + LAYOUTS.find((l) => l[0] === layout)[1].toLowerCase()
+              + (opts.proxies ? ", proxies" : "") + (opts.clean ? ", clean" : "") + " \u2192 " + (dest ? path.basename(dest) : "no folder")}
           </span>
           <button className="ghost tight" disabled={busy || phase === "done"} onClick={() => setEditSetup(true)}>Change</button>
         </div>
@@ -278,38 +339,70 @@ export default function Pack({ report = () => {} }) {
           <button className="ghost tight" disabled={busy} onClick={() => { const d = pickFolder("Where should the archive go?"); if (d) setDest(d); }}>{dest ? "Change" : "Choose…"}</button>
         </div>
 
+        <div className="pack-presets" role="radiogroup" aria-label="What is this pack for?">
+          {PRESETS.map((p) => (
+            <button key={p.id} role="radio" aria-checked={preset === p.id} className={"pack-preset" + (preset === p.id ? " on" : "")} disabled={busy} onClick={() => applyPreset(p)}>{p.name}</button>
+          ))}
+        </div>
+        <p className="help">{preset === "custom" ? "Your own settings (see More options). Your original project and media stay untouched." : PRESETS.find((p) => p.id === preset).help + " Your original project and media stay untouched."}</p>
+
+        <button className="link-btn pack-more" aria-expanded={more} onClick={() => setMore(!more)}><span className={"caret" + (more ? " open" : "")}><Caret size={11} /></span>{" More options"}</button>
+        {more && (
+        <div className="pack-options">
         <div className="chips" role="group" aria-label="Options">
-          <button className={"chip" + (opts.trim ? " on" : "")} aria-pressed={opts.trim} disabled={busy} onClick={() => change(() => setOpts({ ...opts, trim: !opts.trim }))}>Trim unused footage</button>
-          <button className={"chip" + (opts.trim && opts.split !== false ? " on" : "")} aria-pressed={opts.split !== false} disabled={busy || !opts.trim} title="A clip used in places far apart keeps only those parts, joined into one file" onClick={() => change(() => setOpts({ ...opts, split: opts.split === false }))}>Split far-apart uses</button>
-          <button className={"chip" + (opts.organize ? " on" : "")} aria-pressed={opts.organize} disabled={busy} onClick={() => change(() => setOpts({ ...opts, organize: !opts.organize }))}>Sort into folders</button>
-          <button className={"chip" + (opts.includeUnused ? " on" : "")} aria-pressed={opts.includeUnused} disabled={busy} onClick={() => change(() => setOpts({ ...opts, includeUnused: !opts.includeUnused }))}>Copy unused media</button>
-        </div>
-
-        <div className={"pack-handles" + (trimDisabled ? " off" : "")}>
-          <span className="gap-size-label">Handles</span>
-          <div className="seg small" role="radiogroup" aria-label="Seconds kept before and after each used part">
-            {HANDLES.map((n) => (
-              <button key={n} role="radio" aria-checked={handles === n} className={handles === n ? "on" : ""} disabled={busy || trimDisabled} onClick={() => change(() => setHandles(n))}>{n}</button>
-            ))}
+            <button className={"chip" + (opts.trim ? " on" : "")} aria-pressed={!!opts.trim} disabled={busy} onClick={() => setOpt("trim", !opts.trim)}>Trim unused footage</button>
+            <button className={"chip" + (opts.trim && opts.wholeBroll ? " on" : "")} aria-pressed={!!opts.wholeBroll} disabled={busy || !opts.trim} title="Footage that only sits above V1 is copied whole, so its timing can still be changed" onClick={() => setOpt("wholeBroll", !opts.wholeBroll)}>Keep B-roll whole</button>
+            <button className={"chip" + (opts.proxies ? " on" : "")} aria-pressed={!!opts.proxies} disabled={busy} title="Copies attached proxies into Media/Proxies and keeps them attached. Clips with a proxy are copied whole." onClick={() => setOpt("proxies", !opts.proxies)}>Include proxies</button>
+            <button className={"chip" + (opts.aeFootage ? " on" : "")} aria-pressed={!!opts.aeFootage} disabled={busy} title="Also copies the footage used inside linked After Effects projects, next to the .aep" onClick={() => setOpt("aeFootage", !opts.aeFootage)}>AE comp footage</button>
+            <button className={"chip" + (opts.rename ? " on" : "")} aria-pressed={!!opts.rename} disabled={busy} title="Archived files are named after the clip's name in the Project panel" onClick={() => setOpt("rename", !opts.rename)}>Name from project</button>
+            <button className={"chip" + (opts.clean ? " on" : "")} aria-pressed={!!opts.clean} disabled={busy} title="Removes clips no packed sequence uses from the archive copy of the project" onClick={() => change(() => setOpts({ ...opts, clean: !opts.clean, includeUnused: opts.clean ? opts.includeUnused : false }))}>Clean archive project</button>
+            <button className={"chip" + (opts.includeUnused && !opts.clean ? " on" : "")} aria-pressed={!!opts.includeUnused} disabled={busy || !!opts.clean} onClick={() => setOpt("includeUnused", !opts.includeUnused)}>Copy unused media</button>
           </div>
-          <span className="gap-size-label">sec each side</span>
-        </div>
 
-        <div className="pack-handles">
-          <span className="gap-size-label">At once</span>
-          <div className="seg small" role="radiogroup" aria-label="How many files to pack at the same time">
-            {LANES.map((n) => (
-              <button key={n} role="radio" aria-checked={lanes === n} className={lanes === n ? "on" : ""} disabled={busy} onClick={() => setLanes(n)}>{n}</button>
-            ))}
+          <div className={"pack-handles" + (trimDisabled ? " off" : "")}>
+            <span className="gap-size-label">Handles</span>
+            <div className="seg small" role="radiogroup" aria-label="Seconds kept before and after each used part">
+              {HANDLES.map((n) => (
+                <button key={n} role="radio" aria-checked={handles === n} className={handles === n ? "on" : ""} disabled={busy || trimDisabled} onClick={() => change(() => setHandles(n))}>{n}</button>
+              ))}
+            </div>
+            <span className="gap-size-label">sec each side</span>
           </div>
-          <span className="gap-size-label">{lanes === 1 ? "file (slow or network drive)" : "files"}</span>
+
+          <div className={"pack-handles" + (trimDisabled ? " off" : "")}>
+            <span className="gap-size-label">Split</span>
+            <div className="seg small" role="radiogroup" aria-label="Split a clip that is used in several places">
+              {SPLITS.map(([id, label]) => (
+                <button key={id} role="radio" aria-checked={split === id} className={split === id ? "on" : ""} disabled={busy || trimDisabled} onClick={() => setOpt("split", id)}>{label}</button>
+              ))}
+            </div>
+          </div>
+
+          <div className="pack-handles">
+            <span className="gap-size-label">Folders</span>
+            <div className="seg small" role="radiogroup" aria-label="How the archive's Media folder is laid out">
+              {LAYOUTS.map(([id, label]) => (
+                <button key={id} role="radio" aria-checked={layout === id} className={layout === id ? "on" : ""} disabled={busy} onClick={() => change(() => setOpts({ ...opts, layout: id }))}>{label}</button>
+              ))}
+            </div>
+          </div>
+
+          <div className="pack-handles">
+            <span className="gap-size-label">At once</span>
+            <div className="seg small" role="radiogroup" aria-label="How many files to pack at the same time">
+              {LANES.map((n) => (
+                <button key={n} role="radio" aria-checked={lanes === n} className={lanes === n ? "on" : ""} disabled={busy} onClick={() => setLanes(n)}>{n}</button>
+              ))}
+            </div>
+            <span className="gap-size-label">{lanes === 1 ? "file (slow or network drive)" : "files"}</span>
+          </div>
+
+          <p className="help">{LAYOUT_HELP[layout] + (opts.trim && split === "tight" ? " Every use of a clip is kept as its own part: the smallest archive, with the least room to re-edit." : "")}</p>
+
         </div>
+        )}
 
-        <p className="help">{opts.trim
-          ? "Keeps only the parts your sequences use, plus handles. No re-encode: same codec, same pixels. Your original project and media stay untouched."
-          : "Copies every used file whole into one folder and relinks a copy of the project. Your original stays untouched."}</p>
-
-        {phase !== "ready" && phase !== "confirm" && phase !== "done" && (
+        {!plan && phase !== "done" && (
           <button className="primary" disabled={busy || !ff} onClick={analyze}>{phase === "analyzing" ? "Analyzing…" : "Analyze project"}</button>
         )}
         {plan && editSetup && <button className="ghost tight" onClick={() => setEditSetup(false)}>Done</button>}
@@ -335,13 +428,13 @@ export default function Pack({ report = () => {} }) {
 
       <div aria-live="polite">{err && <p className="msg bad">{err}</p>}</div>
 
-      {plan && sum && phase !== "done" && (
+      {plan && sum && usage && phase !== "done" && (
         <section className="summary" aria-label="Analysis">
           <div className="score">
             <span className="score-num num ok">{pct(sum.after, sum.before)}<small>%</small></span>
             <div className="score-text">
               <b>{sum.before - sum.after > 0 ? "~" + E.fmtBytes(sum.before - sum.after) + " smaller" : "Ready to collect"}</b>
-              <span>{plural(sum.trim + sum.copy, "file")} from {plural(scan.sequences, "sequence")} {"·"} {plural(scan.clips, "clip")}</span>
+              <span>{plural(sum.trim + sum.copy, "file")} from {plural(usage.sequences, "sequence")} {"·"} {plural(usage.clips, "clip")}</span>
             </div>
           </div>
           <SizeBars before={sum.before} after={sum.after} />
@@ -354,6 +447,7 @@ export default function Pack({ report = () => {} }) {
           {phase === "confirm" ? (
             <div className="confirm-box">
               <p>Premiere will <b>save your project</b>, then open the archive copy in its place. Your original project and media aren't changed.</p>
+              {(!allSeqs || opts.clean) && <p className="help">{"In the archive copy only: " + [!allSeqs ? plural(scan.seqs.length - seqIds.length, "unticked sequence") + " removed" : "", opts.clean ? "unused clips removed" : ""].filter(Boolean).join(", ") + "."}</p>}
               <p className="help trunc" title={dest}>{"Into " + shortPath(dest)}</p>
               <div className="inline">
                 <button className="ghost tight strong" onClick={pack}>Pack now</button>
@@ -362,7 +456,7 @@ export default function Pack({ report = () => {} }) {
             </div>
           ) : phase === "ready" && (
             <div className="summary-acts">
-              <button className="primary" disabled={!dest || tooBig} onClick={() => setPhase("confirm")}>{dest ? "Pack project" : "Choose a folder first"}</button>
+              <button className="primary" disabled={!dest || tooBig || !(sum.trim + sum.copy)} onClick={() => setPhase("confirm")}>{!dest ? "Choose a folder first" : sum.trim + sum.copy ? "Pack project" : "Nothing to pack"}</button>
               <button className="ghost" onClick={analyze}>Analyze again</button>
             </div>
           )}
@@ -385,6 +479,7 @@ export default function Pack({ report = () => {} }) {
               {result.problems.length > 4 && <div>{"+ " + (result.problems.length - 4) + " more in the report"}</div>}
             </div>
           )}
+          {(result.res.seqRemoved > 0 || result.res.removed > 0 || result.res.proxies > 0) && <p className="help">{[result.res.seqRemoved ? plural(result.res.seqRemoved, "sequence") + " removed" : "", result.res.removed ? plural(result.res.removed, "unused item") + " removed" : "", result.res.proxies ? plural(result.res.proxies, "proxy", "proxies") + " attached" : ""].filter(Boolean).join(" \u00B7 ") + " in the archive copy."}</p>}
           {!result.res.error && <p className="help">Premiere has the archive copy open now. Scrub it once before you delete anything.</p>}
           <div className="summary-acts">
             <button className="primary" onClick={() => lib("openFolder", { path: result.root }).catch((e) => setErr(e.message))}><Folder size={14} /> Open archive</button>
@@ -392,13 +487,44 @@ export default function Pack({ report = () => {} }) {
           </div>
           <div className="inline">
             <button className="ghost tight" onClick={backToOriginal}>Back to original project</button>
-            <button className="ghost tight" onClick={() => { setPhase("idle"); setPlan(null); setResult(null); }}>Pack another</button>
+            <button className="ghost tight" onClick={reset}>Pack another</button>
           </div>
         </section>
       )}
 
       {plan && (
         <>
+          {scan && scan.seqs.length > 1 && phase !== "done" && (
+            <section className="pack-group pack-seqs">
+              <button className="pack-group-head" aria-expanded={seqOpen} onClick={() => setSeqOpen(!seqOpen)}>
+                <span className={"caret" + (seqOpen ? " open" : "")}><Caret size={11} /></span>
+                <span className="tag">Sequences</span>
+                <span className="count num">{seqIds.length + " of " + scan.seqs.length}</span>
+                <span className="grow" />
+                <span className="size">{allSeqs ? "All packed" : "Only ticked ones packed"}</span>
+              </button>
+              {seqOpen && (
+                <div className="pack-seq-list">
+                  {scan.seqs.map((sq) => {
+                    const picked = (chosen || scan.seqs.map((x) => x.id)).indexOf(sq.id) >= 0;
+                    const viaNest = !picked && seqIds.indexOf(sq.id) >= 0;
+                    return (
+                      <label key={sq.id} className={"check-inline pack-seq" + (viaNest ? " via" : "")}>
+                        <input type="checkbox" checked={picked || viaNest} disabled={busy || viaNest} onChange={() => toggleSeq(sq.id)} />
+                        <span className="trunc grow">{sq.name}</span>
+                        <span className="num dim">{viaNest ? "nested" : plural(sq.clips, "clip")}</span>
+                      </label>
+                    );
+                  })}
+                  <div className="inline">
+                    <button className="ghost tight" disabled={busy} onClick={() => change(() => setChosen(null))}>All</button>
+                    <button className="ghost tight" disabled={busy} onClick={() => change(() => setChosen([]))}>None</button>
+                  </div>
+                  {!allSeqs && <p className="help">Unticked sequences are removed from the archive copy. Your original project keeps them.</p>}
+                </div>
+              )}
+            </section>
+          )}
           <div className="chips pack-filter" role="group" aria-label="Show">
             {FILTERS.filter(([id]) => id === "all" || counts[id]).map(([id, label]) => (
               <button key={id} className={"chip" + (filter === id ? " on" : "")} aria-pressed={filter === id} onClick={() => { setFilter(id); setShown(120); }}>
@@ -410,6 +536,13 @@ export default function Pack({ report = () => {} }) {
             <input className="search" type="search" name="pack-filter" autoComplete="off" spellCheck={false} aria-label="Find a file" placeholder={"Find a file\u2026"} value={q} onChange={(ev) => { setQ(ev.target.value); setShown(120); }} />
           )}
           {rowCount === 0 && <p className="help">{"No files match."}</p>}
+          {shownTrimmable.length > 1 && phase !== "done" && (
+            <div className="pack-bulk">
+              <span className="gap-size-label">{plural(shownTrimmable.length, "trimmable clip") + " shown"}</span>
+              <button className="ghost tight" disabled={busy} onClick={() => setWhole(shownTrimmable.map((e) => e.src), false)}>Trim all</button>
+              <button className="ghost tight" disabled={busy} onClick={() => setWhole(shownTrimmable.map((e) => e.src), true)}>Keep all whole</button>
+            </div>
+          )}
           {(() => {
             let left = shown;
             return groups.map((g) => {
@@ -428,7 +561,7 @@ export default function Pack({ report = () => {} }) {
                   {rows.length > 0 && (
                     <ol className="rows pack-list">
                       {rows.map((e) => (
-                        <FileRow key={e.src} e={e} ff={ff} open={openRow === e.src} toggle={() => setOpenRow(openRow === e.src ? null : e.src)} />
+                        <FileRow key={e.src} e={e} ff={ff} open={openRow === e.src} toggle={() => setOpenRow(openRow === e.src ? null : e.src)} setWhole={setWhole} locked={busy || phase === "done"} />
                       ))}
                     </ol>
                   )}
@@ -437,7 +570,7 @@ export default function Pack({ report = () => {} }) {
             });
           })()}
           {rowCount > shown && <button className="ghost show-more" onClick={() => setShown(shown + 200)}>Show more</button>}
-          {opts.trim && <p className="help pack-legend"><i className="k" /> kept <i className="u" /> used in a sequence. Each picture is a frame from the clip. MP4, MOV and M4V are trimmed; MXF, MTS, BRAW, R3D, audio and graphics are copied whole.</p>}
+          {opts.trim && <p className="help pack-legend"><i className="k" /> kept <i className="u" /> used in a sequence. Trim / Whole on a clip switches it; a clip kept whole can still be re-timed by whoever gets the archive. B-roll means footage only used above V1. MP4, MOV and M4V are trimmed; MXF, MTS, BRAW, R3D, audio and graphics are copied whole.</p>}
         </>
       )}
 

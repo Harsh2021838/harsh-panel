@@ -68,62 +68,96 @@
         }
     }
 
-    function eachClip(proj, fn) {
-        for (var s = 0; s < proj.sequences.numSequences; s++) {
-            var seq = proj.sequences[s];
+    // Every clip in the given sequences. fn(clip, seq, trackName). Clips that are themselves
+    // sequences (nests, multicam) go to nestFn(clip, seq) instead.
+    function eachClipIn(seqList, fn, nestFn) {
+        for (var s = 0; s < seqList.length; s++) {
+            var seq = seqList[s];
             var groups = [seq.videoTracks, seq.audioTracks];
             for (var g = 0; g < 2; g++) {
                 for (var t = 0; t < groups[g].numTracks; t++) {
                     var tr = groups[g][t];
                     for (var k = 0; k < tr.clips.numItems; k++) {
                         var clip = tr.clips[k];
-                        if (!clip || !clip.projectItem || isSeq(clip.projectItem)) continue;
+                        if (!clip || !clip.projectItem) continue;
+                        if (isSeq(clip.projectItem)) { if (nestFn) nestFn(clip, seq); continue; }
                         fn(clip, seq, (g === 0 ? "V" : "A") + (t + 1));
                     }
                 }
             }
         }
     }
+    function allSeqs(proj) {
+        var out = [];
+        for (var s = 0; s < proj.sequences.numSequences; s++) out.push(proj.sequences[s]);
+        return out;
+    }
+    function seqId(seq) { try { return String(seq.sequenceID); } catch (e) { return ""; } }
+    function nodeOf(pi) { try { return String(pi.nodeId); } catch (e) { return ""; } }
+    function speedChanged(clip) {
+        try { if (Math.abs(clip.getSpeed() - 1) > 0.0001) return true; } catch (e) {}
+        try { if (clip.isSpeedReversed()) return true; } catch (e2) {}
+        return false;
+    }
+    function proxyOf(pi) {
+        try { if (pi.hasProxy()) { var p = pi.getProxyPath(); return p ? String(p) : ""; } } catch (e) {}
+        return "";
+    }
+    function samePath(x, y) {
+        if (x === y) return true;
+        try { return new File(x).fsName === new File(y).fsName; } catch (e) { return false; }
+    }
 
+    // What the project holds: every media item, and for every sequence the files it uses
+    // (which stretches, on which tracks) and the sequences nested inside it.
     api.analyze = function () {
         var proj = app.project;
         if (!proj || !proj.rootItem) throw new Error("Open a project first.");
         var list = [];
         walk(proj.rootItem, "", list);
-        var usage = {}, clips = 0;
-        eachClip(proj, function (clip, seq) {
-            var p = mediaPath(clip.projectItem);
-            if (!p) return;
-            clips++;
-            var a = clip.inPoint.seconds, b = clip.outPoint.seconds;
-            var lo = Math.min(a, b), hi = Math.max(a, b);
-            var u = usage[p];
-            if (!u) u = usage[p] = { min: lo, max: hi, count: 0, seqs: {}, spans: [] };
-            if (lo < u.min) u.min = lo;
-            if (hi > u.max) u.max = hi;
-            u.count++;
-            u.seqs[seq.name] = true;
-            u.spans.push([lo, hi]);
-        });
         var items = [];
         for (var i = 0; i < list.length; i++) {
             var it = list[i].item, p2 = mediaPath(it);
             if (!p2) continue;
             var off = false;
             try { off = it.isOffline(); } catch (e) {}
-            var u2 = usage[p2], used = null;
-            if (u2) {
-                var names = [];
-                for (var n in u2.seqs) if (u2.seqs.hasOwnProperty(n)) names.push(n);
-                used = { min: u2.min, max: u2.max, count: u2.count, seqs: names, spans: mergeSpans(u2.spans) };
-            }
-            items.push({ name: it.name, path: p2, bin: list[i].bin, offline: off, used: used });
+            items.push({ name: it.name, path: p2, bin: list[i].bin, offline: off, proxy: proxyOf(it) });
         }
-        return { projectName: proj.name, projectPath: proj.path, sequences: proj.sequences.numSequences, clips: clips, items: items };
+        var seqs = allSeqs(proj), byNode = {}, out = [];
+        for (var s = 0; s < seqs.length; s++) { try { byNode[nodeOf(seqs[s].projectItem)] = seqId(seqs[s]); } catch (e3) {} }
+        for (var s2 = 0; s2 < seqs.length; s2++) {
+            var uses = {}, nested = {}, clips = 0;
+            eachClipIn([seqs[s2]], function (clip, seq, track) {
+                var p = mediaPath(clip.projectItem);
+                if (!p) return;
+                clips++;
+                var a = clip.inPoint.seconds, b = clip.outPoint.seconds;
+                var u = uses[p];
+                if (!u) u = uses[p] = { spans: [], tracks: {}, speed: false };
+                u.spans.push([Math.min(a, b), Math.max(a, b)]);
+                u.tracks[track] = true;
+                if (speedChanged(clip)) u.speed = true;
+            }, function (clip) {
+                var id = byNode[nodeOf(clip.projectItem)];
+                if (id) nested[id] = true;
+            });
+            var useList = [];
+            for (var p3 in uses) if (uses.hasOwnProperty(p3)) {
+                var tr = [];
+                for (var tn in uses[p3].tracks) if (uses[p3].tracks.hasOwnProperty(tn)) tr.push(tn);
+                useList.push({ path: p3, spans: mergeSpans(uses[p3].spans), tracks: tr, speed: uses[p3].speed });
+            }
+            var nest = [];
+            for (var n in nested) if (nested.hasOwnProperty(n)) nest.push(n);
+            out.push({ id: seqId(seqs[s2]), name: seqs[s2].name, clips: clips, nested: nest, uses: useList });
+        }
+        return { projectName: proj.name, projectPath: proj.path, items: items, seqs: out };
     };
 
+    // In the archive copy: drop unchosen sequences, shift clips on trimmed files, relink, attach
+    // proxies, clear out what isn't used, save. The original project is only saved, never changed.
     api.pack = function (a) {
-        var res = { adjusted: 0, relinked: 0, adjustFailed: [], relinkFailed: [] };
+        var res = { adjusted: 0, relinked: 0, adjustFailed: [], relinkFailed: [], seqRemoved: 0, seqFailed: [], removed: 0, cleanError: "", proxies: 0, proxyFailed: [], proxyStale: [] };
         var f = new File(a.planFile);
         f.encoding = "UTF-8";
         if (!f.open("r")) throw new Error("Couldn't read the pack plan. Try again.");
@@ -142,8 +176,24 @@
         }
         if (!proj) throw new Error("Premiere didn't open the archive copy, so nothing was relinked. Your original project is unchanged.");
 
+        // 0) keep only the chosen sequences (and what they nest)
+        if (a.keepSeqs && a.keepSeqs.length) {
+            var keep = {};
+            for (var k0 = 0; k0 < a.keepSeqs.length; k0++) keep[a.keepSeqs[k0]] = true;
+            var drop = [], every = allSeqs(proj);
+            for (var d = 0; d < every.length; d++) if (!keep[seqId(every[d])]) drop.push(every[d]);
+            for (var d2 = 0; d2 < drop.length; d2++) {
+                var nm = drop[d2].name, gone = false;
+                try { gone = proj.deleteSequence(drop[d2]); } catch (eS) {}
+                if (gone) res.seqRemoved++; else res.seqFailed.push(nm);
+            }
+        }
+        var seqs = allSeqs(proj);
+
         // 1) clips on trimmed files: shift in/out by the trim offset, keep their place on the timeline
-        eachClip(proj, function (clip, seq, track) {
+        var usedNodes = {};
+        eachClipIn(seqs, function (clip, seq, track) {
+            usedNodes[nodeOf(clip.projectItem)] = true;
             var e = byOrig[mediaPath(clip.projectItem)];
             if (!e || !e.pieces || !e.pieces.length) return;
             var pc = pieceFor(e, Number(clip.inPoint.ticks), Number(clip.outPoint.ticks));
@@ -168,20 +218,50 @@
             }
         });
 
-        // 2) relink every project item to its archived file
+        // 2) relink every project item to its archived file; 3) proxies
         var list = [];
         walk(proj.rootItem, "", list);
+        var unused = [], usedCount = 0;
+        for (var un in usedNodes) if (usedNodes.hasOwnProperty(un) && un) usedCount++;
+        var canClean = a.clean && usedCount > 0;
+        if (a.clean && !canClean) res.cleanError = "couldn't tell which items are in use, so nothing was removed";
         for (var m = 0; m < list.length; m++) {
             var it = list[m].item, e3 = byOrig[mediaPath(it)];
+            if (canClean && nodeOf(it) && !usedNodes[nodeOf(it)]) { unused.push(it); continue; }
             if (!e3) continue;
+            var trimmed = e3.pieces && e3.pieces.length;
             try {
-                if (it.canChangeMediaPath() && it.changeMediaPath(e3.newPath, true)) {
+                var can = true;
+                try { can = it.canChangeMediaPath(); } catch (eC) {}
+                if (can) it.changeMediaPath(e3.newPath, true);
+                if (samePath(mediaPath(it), e3.newPath)) {
                     res.relinked++;
-                    if (e3.pieces && e3.pieces.length) { try { it.clearInPoint(); it.clearOutPoint(); } catch (e4) {} }
-                } else res.relinkFailed.push({ name: it.name, path: e3.orig });
+                    if (trimmed) { try { it.clearInPoint(); it.clearOutPoint(); } catch (e4) {} }
+                } else { res.relinkFailed.push({ name: it.name, path: e3.orig }); continue; }
             } catch (e5) {
                 res.relinkFailed.push({ name: it.name, path: e3.orig, reason: String(e5.message || e5) });
+                continue;
             }
+            if (e3.proxy) {
+                var okP = false;
+                try { it.attachProxy(e3.proxy, 0); okP = samePath(proxyOf(it), e3.proxy); } catch (e6) {}
+                if (okP) res.proxies++; else res.proxyFailed.push(it.name);
+            } else if (trimmed && proxyOf(it)) {
+                // a full-length proxy no longer matches a trimmed clip
+                var off2 = false;
+                try { if (it.detachProxy) { it.detachProxy(); off2 = !proxyOf(it); } } catch (e7) {}
+                if (!off2) res.proxyStale.push(it.name);
+            }
+        }
+
+        // 4) clear out what no remaining sequence uses
+        if (canClean && unused.length) {
+            try {
+                var tmp = proj.rootItem.createBin("_Pack unused");
+                if (!tmp) throw new Error("couldn't make a bin");
+                for (var u = 0; u < unused.length; u++) { try { unused[u].moveBin(tmp); res.removed++; } catch (e8) {} }
+                tmp.deleteBin();
+            } catch (e9) { res.cleanError = String(e9.message || e9); res.removed = 0; }
         }
         proj.save();
         res.projectPath = proj.path;
@@ -197,7 +277,7 @@
     api.info = function () { return { project: app.project ? app.project.name : "", path: app.project ? app.project.path : "" }; };
 
     $.HarshPack = {
-        version: 2,
+        version: 3,
         call: function (name, arg) {
             try {
                 if (!api[name]) throw new Error("Unknown command: " + name);

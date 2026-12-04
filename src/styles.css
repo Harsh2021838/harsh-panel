@@ -679,3 +679,35 @@ input[type="checkbox"] { accent-color: var(--mark); margin: 0; width: 13px; heig
 .pack-thumb.noimg .pack-act.missing, .pack-thumb.noimg .pack-act.bad { background: rgba(255, 123, 107, 0.14); }
 .pack-thumb.noimg .pack-act.copy, .pack-thumb.noimg .pack-act.sequence { color: var(--ink-2); }
 .pack .search { margin-bottom: 10px; }
+.pack-rowline { display: flex; align-items: flex-start; gap: 6px; }
+.pack-rowline .row-head { flex: 1; min-width: 0; }
+.pack-mode {
+  flex: none; margin-top: 10px; padding: 3px 8px; border-radius: 999px; border: 1px solid transparent; font: inherit; font-size: 11px; font-weight: 600;
+  background: var(--mark-soft); color: var(--mark); cursor: pointer;
+}
+:root[data-theme="light"] .pack-mode { color: #8a6d00; }
+.pack-mode.whole, :root[data-theme="light"] .pack-mode.whole { background: none; border-color: var(--line); color: var(--ink-2); }
+.pack-mode:hover:not(:disabled) { border-color: var(--mark); }
+.pack-mode:disabled { opacity: 0.5; cursor: default; }
+.pack-bulk { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+.pack-bulk .gap-size-label { flex: 1; min-width: 120px; }
+.pack-seqs { margin-top: 16px; }
+.pack-seqs + .pack-filter { margin-top: 12px; }
+.pack-seq-list { display: flex; flex-direction: column; gap: 6px; padding: 8px 2px 2px; }
+.pack-seq { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.pack-seq .grow { flex: 1; min-width: 0; }
+.pack-seq .dim { color: var(--ink-3); font-size: 11px; }
+.pack-seq.via { opacity: 0.7; }
+.pack-group-head .size { font-size: 11px; }
+.pack-presets { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.pack-preset {
+  padding: 9px 6px; border-radius: 8px; border: 1px solid var(--line); background: var(--raise); color: var(--ink-2);
+  font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; text-align: center;
+}
+.pack-preset:hover:not(:disabled) { color: var(--ink); border-color: var(--ink-3); }
+.pack-preset.on { background: var(--mark-soft); border-color: var(--mark); color: var(--ink); }
+.pack-preset:disabled { opacity: 0.5; cursor: default; }
+.pack-more { display: inline-flex; align-items: center; gap: 5px; align-self: flex-start; }
+.pack-more .caret { display: inline-grid; place-items: center; transform: rotate(-90deg); transition: transform 0.12s; }
+.pack-more .caret.open { transform: none; }
+.pack-options { display: flex; flex-direction: column; gap: 10px; padding: 10px; border-radius: 8px; background: var(--sunk); }

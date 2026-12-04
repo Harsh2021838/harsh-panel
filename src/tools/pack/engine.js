@@ -77,6 +77,13 @@ function run(bin, args, signal) {
   });
 }
 
+const probeCache = new Map(), kfCache = new Map();
+function stamp(file) { try { const st = fs.statSync(file); return file + '|' + st.size + '|' + st.mtimeMs; } catch (e) { return file; } }
+async function probeOnce(ff, file) {
+  const k = stamp(file);
+  if (!probeCache.has(k)) probeCache.set(k, await probe(ff, file));
+  return probeCache.get(k);
+}
 async function probe(ff, file) {
   const r = await run(ff.ffprobe, ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file]);
   if (r.code !== 0) return null;
@@ -101,6 +108,11 @@ async function probe(ff, file) {
 async function keyframeBefore(ff, file, info, rel) {
   if (rel <= 0) return 0;
   if (INTRA.includes(info.codec) && info.fps) return Math.floor(rel * info.fps + 1e-6) / info.fps;
+  const k = stamp(file) + '@' + rel.toFixed(3);
+  if (!kfCache.has(k)) kfCache.set(k, await keyframeScan(ff, file, info, rel));
+  return kfCache.get(k);
+}
+async function keyframeScan(ff, file, info, rel) {
   for (const win of [30, 120, Infinity]) {
     const absTarget = info.start + rel;
     const from = win === Infinity ? 0 : Math.max(0, absTarget - win);
@@ -135,12 +147,13 @@ function uniqueName(taken, dir, name) {
   return n;
 }
 
-const SPLIT_GAP = 20;  // seconds of unused footage between two uses before the clip is split there
+// Split modes: 'far' splits a clip where 20s or more goes unused, 'tight' at every gap of 2s or more.
+const SPLIT = { far: { gap: 20, max: 8 }, tight: { gap: 2, max: 40 } };
 const SPLIT_PAD = 0.5; // extra tail on each part of a split clip, so the join never touches a used frame
-const MAX_PIECES = 8;
 
-// Used spans -> the few stretches worth keeping. Uses closer than SPLIT_GAP (after handles) stay together.
-function groupSpans(spans, handles) {
+// Used spans -> the stretches worth keeping. Uses closer than the gap (after handles) stay together.
+function groupSpans(spans, handles, mode) {
+  const SPLIT_GAP = mode.gap, MAX_PIECES = mode.max;
   const sorted = spans.map((x) => [Math.min(x[0], x[1]), Math.max(x[0], x[1])]).sort((a, b) => a[0] - b[0]);
   const out = [];
   for (const sp of sorted) {
@@ -157,8 +170,71 @@ function groupSpans(spans, handles) {
   return out;
 }
 
+/** Chosen sequences plus everything nested inside them. */
+function withNested(scan, chosen) {
+  const byId = new Map(scan.seqs.map((q) => [q.id, q]));
+  const out = new Set();
+  const add = (id) => { if (out.has(id) || !byId.has(id)) return; out.add(id); byId.get(id).nested.forEach(add); };
+  (chosen || scan.seqs.map((q) => q.id)).forEach(add);
+  return out;
+}
+
+/** What Premiere reported -> items with `used` filled in from the chosen sequences only. */
+function resolveUsage(scan, chosen) {
+  const ids = withNested(scan, chosen);
+  const use = new Map();
+  let clips = 0;
+  for (const q of scan.seqs) {
+    if (!ids.has(q.id)) continue;
+    clips += q.clips;
+    for (const u of q.uses) {
+      let g = use.get(u.path);
+      if (!g) { g = { min: Infinity, max: -Infinity, count: 0, seqs: [], spans: [], tracks: [], speed: false }; use.set(u.path, g); }
+      for (const sp of u.spans) { g.spans.push(sp); g.min = Math.min(g.min, sp[0]); g.max = Math.max(g.max, sp[1]); g.count++; }
+      if (!g.seqs.includes(q.name)) g.seqs.push(q.name);
+      u.tracks.forEach((t) => { if (!g.tracks.includes(t)) g.tracks.push(t); });
+      g.speed = g.speed || u.speed;
+    }
+  }
+  return { ids: Array.from(ids), sequences: ids.size, clips, items: scan.items.map((it) => ({ ...it, used: use.get(it.path) || null })) };
+}
+
+/** Files an After Effects project points at (footage, images, audio) that are on this computer. */
+function aepFootage(file) {
+  try {
+    if (fs.statSync(file).size > 300 * 1024 * 1024) return [];
+    const text = fs.readFileSync(file).toString('utf8');
+    const seen = new Set(), out = [];
+    const re = /"fullpath":"((?:[^"\\]|\\.)*)"/g;
+    let m;
+    while ((m = re.exec(text))) {
+      let p;
+      try { p = JSON.parse('"' + m[1] + '"'); } catch (e) { continue; }
+      if (!p || seen.has(p)) continue;
+      seen.add(p);
+      try { const st = fs.statSync(p); if (st.isFile()) out.push({ path: p, size: st.size }); } catch (e) {}
+    }
+    return out;
+  } catch (e) { return []; }
+}
+
+const cleanName = (n) => String(n).replace(/[\/\\:*?"<>|]/g, '-').replace(/^\.+/, '').trim() || 'file';
+function commonDir(dirs) {
+  if (!dirs.length) return '';
+  let parts = dirs[0].split(path.sep);
+  for (const d of dirs) {
+    const q = d.split(path.sep);
+    let i = 0;
+    while (i < parts.length && i < q.length && parts[i] === q[i]) i++;
+    parts = parts.slice(0, i);
+  }
+  return parts.join(path.sep) || path.sep;
+}
+
 /**
- * items: [{name, path, bin, offline, used:{min,max,count,seqs,spans}|null}] from host.jsx
+ * items: [{name, path, bin, offline, proxy, used:{min,max,count,seqs,spans,tracks,speed}|null}]
+ * opts: {handles, trim, split:'off'|'far'|'tight', whole:{path:true}, proxies, aeFootage, rename, layout, includeUnused}
+ * (old) items: [{name, path, bin, offline, used:{min,max,count,seqs,spans}|null}] from host.jsx
  * opts: {handles, trim, organize, includeUnused}
  */
 async function buildPlan(items, opts, ff, onProgress, signal) {
@@ -166,11 +242,13 @@ async function buildPlan(items, opts, ff, onProgress, signal) {
   const byPath = new Map();
   for (const it of items) {
     let g = byPath.get(it.path);
-    if (!g) { g = { path: it.path, names: [], used: null, offline: false }; byPath.set(it.path, g); }
+    if (!g) { g = { path: it.path, names: [], used: null, offline: false, bin: it.bin || '', proxy: '' }; byPath.set(it.path, g); }
     g.names.push(it.name);
+    if (it.proxy && !g.proxy) g.proxy = it.proxy;
     g.offline = g.offline || it.offline;
     if (it.used) {
-      if (!g.used) g.used = { min: it.used.min, max: it.used.max, count: 0, seqs: [], spans: [] };
+      if (g.used) continue; // same file, same usage: resolveUsage already merged it per path
+      g.used = { min: it.used.min, max: it.used.max, count: 0, seqs: [], spans: [], tracks: it.used.tracks || [], speed: !!it.used.speed };
       if (it.used.spans) g.used.spans = g.used.spans.concat(it.used.spans);
       g.used.min = Math.min(g.used.min, it.used.min);
       g.used.max = Math.max(g.used.max, it.used.max);
@@ -184,7 +262,11 @@ async function buildPlan(items, opts, ff, onProgress, signal) {
   for (const g of byPath.values()) {
     if (signal && signal.stopped) throw new Error('Stopped.');
     onProgress && onProgress(++i, byPath.size, path.basename(g.path));
-    const e = { src: g.path, name: path.basename(g.path), names: g.names, category: category(g.path), used: g.used, action: 'copy', size: 0, estSize: 0, note: '' };
+    const e = { src: g.path, name: path.basename(g.path), names: g.names, bin: g.bin, category: category(g.path), used: g.used, action: 'copy', size: 0, estSize: 0, note: '' };
+    if (opts.rename && g.names[0]) {
+      const x = path.extname(g.path), n = cleanName(g.names[0]);
+      e.outName = n.toLowerCase().endsWith(x.toLowerCase()) ? n : n + x;
+    }
     plan.push(e);
 
     const seq = imageSequence(g.path);
@@ -203,20 +285,33 @@ async function buildPlan(items, opts, ff, onProgress, signal) {
 
     e.size = fs.statSync(g.path).size;
     e.estSize = e.size;
+    if (opts.aeFootage && e.category === 'After Effects') {
+      e.aeFiles = aepFootage(g.path);
+      e.extra = e.aeFiles.reduce((t, x) => t + x.size, 0);
+      e.note = e.aeFiles.length ? e.aeFiles.length + ' footage file' + (e.aeFiles.length === 1 ? '' : 's') + ' from this comp project copied next to it' : 'No footage files found inside this project';
+    }
+    if (opts.proxies && g.proxy && fs.existsSync(g.proxy)) {
+      e.proxy = g.proxy;
+      e.extra = (e.extra || 0) + fs.statSync(g.proxy).size;
+    }
     if (!opts.trim || !g.used || e.category !== 'Footage' || !TRIMMABLE.includes(ext(g.path))) {
       if (opts.trim && g.used && e.category === 'Footage') e.note = '.' + ext(g.path) + ' is copied whole (not safe to stream-trim)';
       continue;
     }
 
-    const info = await probe(ff, g.path);
+    const info = await probeOnce(ff, g.path);
     if (!info || !info.hasVideo || !info.duration) { e.note = 'Could not read with ffprobe — copied whole'; continue; }
     e.info = info;
     e.duration = info.duration;
+    e.canTrim = true;
+    if (g.used.speed) { e.canTrim = false; e.note = 'Has speed-changed or reversed clips, copied whole to be safe'; continue; }
+    if (e.proxy) { e.canTrim = false; e.note = 'Copied whole with its proxy (a trimmed clip would no longer match the proxy)'; continue; }
     const h = Math.max(0, Number(opts.handles) || 0);
     const spans = g.used.spans && g.used.spans.length ? g.used.spans : [[g.used.min, g.used.max]];
     const pcm = info.audio.filter((c) => c.indexOf('pcm_') === 0).length;
-    const canSplit = opts.split !== false && (pcm === 0 || pcm === info.audio.length);
-    const groups = canSplit ? groupSpans(spans, h) : [[g.used.min, g.used.max]];
+    const mode = SPLIT[opts.split === false ? 'off' : opts.split === true || opts.split == null ? 'far' : opts.split];
+    const canSplit = mode && (pcm === 0 || pcm === info.audio.length);
+    const groups = canSplit ? groupSpans(spans, h, mode) : [[g.used.min, g.used.max]];
     // each piece starts on the keyframe at or before its first used frame (minus handles)
     const pieces = [];
     for (const [a, b] of groups) {
@@ -228,7 +323,16 @@ async function buildPlan(items, opts, ff, onProgress, signal) {
     }
     const keep = pieces.reduce((t, x) => t + (x.end - x.start), 0);
     e.keepStart = pieces[0].start; e.keepEnd = pieces[pieces.length - 1].end;
-    if (keep / info.duration > 0.85) { e.note = 'Uses ' + Math.round(keep / info.duration * 100) + '% of the clip, copied whole'; continue; }
+    if (keep / info.duration > 0.85) { e.canTrim = false; e.note = 'Uses ' + Math.round(keep / info.duration * 100) + '% of the clip, copied whole'; continue; }
+    e.trimSize = Math.round(e.size * keep / info.duration);
+    const vt = (g.used.tracks || []).filter((t) => t.charAt(0) === 'V');
+    const broll = vt.length > 0 && vt.indexOf('V1') < 0; // only ever sits above V1
+    const picked = opts.whole && Object.prototype.hasOwnProperty.call(opts.whole, g.path) ? opts.whole[g.path] : null;
+    if (picked === true || (picked === null && opts.wholeBroll && broll)) {
+      e.whole = true;
+      e.note = (picked === true ? 'Kept whole (your choice)' : 'B-roll, kept whole') + ', so its timing can still be changed';
+      continue;
+    }
     e.action = 'trim';
     e.pieces = pieces;
     e.trimStart = pieces[0].start;
@@ -237,7 +341,9 @@ async function buildPlan(items, opts, ff, onProgress, signal) {
     e.note = pieces.length > 1
       ? 'Keeps ' + pieces.length + ' parts (' + fmtTime(keep) + ' of ' + fmtTime(info.duration) + '), joined into one file'
       : 'Keeps ' + fmtTime(pieces[0].start) + ' \u2013 ' + fmtTime(pieces[0].end) + ' of ' + fmtTime(info.duration);
+    if (g.proxy && !opts.proxies) e.note += ' \u00b7 its proxy would no longer match, so Pack detaches it in the archive copy';
   }
+  for (const e of plan) if (e.extra && e.action !== 'missing' && e.action !== 'skip') { e.size += e.extra; e.estSize += e.extra; }
   return plan;
 }
 
@@ -410,14 +516,29 @@ async function execute(plan, root, opts, ff, onProgress, signal) {
   const work = plan.filter((e) => ['trim', 'copy', 'sequence'].includes(e.action));
 
   // Names are decided up front, in plan order, so running in parallel never changes them.
+  const layout = opts.layout || (opts.organize === false ? 'flat' : 'type');
+  const root0 = layout === 'disk' ? commonDir(work.map((e) => path.dirname(e.src))) : '';
   for (const e of work) {
-    const dir = opts.organize ? path.join(mediaRoot, e.category) : mediaRoot;
+    let dir = mediaRoot;
+    if (layout === 'type') dir = path.join(mediaRoot, e.category);
+    else if (layout === 'bins') dir = path.join(mediaRoot, ...String(e.bin || '').split('/').filter(Boolean).map(cleanName));
+    else if (layout === 'disk') { const rel = path.relative(root0, path.dirname(e.src)); dir = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? path.join(mediaRoot, rel) : mediaRoot; }
     fs.mkdirSync(dir, { recursive: true });
     if (e.action === 'sequence') {
       e.seqDir = path.join(dir, uniqueName(taken, dir, e.seqPrefix + '_seq'));
       e.dest = path.join(e.seqDir, path.basename(e.src));
     } else {
-      e.dest = path.join(dir, uniqueName(taken, dir, e.name));
+      e.dest = path.join(dir, uniqueName(taken, dir, e.outName || e.name));
+    }
+    if (e.proxy) {
+      const pdir = path.join(root, 'Media', 'Proxies');
+      fs.mkdirSync(pdir, { recursive: true });
+      e.proxyDest = path.join(pdir, uniqueName(taken, pdir, path.basename(e.proxy)));
+    }
+    if (e.aeFiles && e.aeFiles.length) {
+      const adir = path.join(dir, path.basename(e.dest, path.extname(e.dest)) + ' footage');
+      e.aeFiles.forEach((x) => { x.dest = path.join(adir, uniqueName(taken, adir, path.basename(x.path))); });
+      e.aeDir = adir;
     }
   }
 
@@ -465,6 +586,19 @@ async function execute(plan, root, opts, ff, onProgress, signal) {
       tell(e.action);
       try {
         await packOne(e, ff, signal);
+        if (e.proxyDest) {
+          try { await fs.promises.copyFile(e.proxy, e.proxyDest); e.finalSize += sizeOf(e.proxyDest); }
+          catch (x) { e.proxyDest = null; e.note += ' \u00b7 proxy could not be copied (' + String(x.message || x) + ')'; }
+        }
+        if (e.aeDir) {
+          fs.mkdirSync(e.aeDir, { recursive: true });
+          let ok = 0;
+          for (const x of e.aeFiles) {
+            if (signal && signal.stopped) throw new Error(STOPPED);
+            try { await fs.promises.copyFile(x.path, x.dest); ok++; e.finalSize += x.size; } catch (y) {}
+          }
+          e.aeCopied = ok;
+        }
       } catch (err) {
         if (signal && signal.stopped) { active.delete(e); return; }
         e.error = String(err.message || err);
@@ -513,7 +647,7 @@ async function thumb(ff, e) {
 function relinkPlan(plan) {
   // pieces: source range [a, b] (ticks) now lives `off` ticks earlier in the archived file
   return plan.filter((e) => e.done).map((e) => ({
-    orig: e.src, newPath: e.dest,
+    orig: e.src, newPath: e.dest, proxy: e.proxyDest || '',
     pieces: (e.map || []).map((m) => ({ a: Math.round(m.start * TICKS), b: Math.round(m.end * TICKS), off: Math.round((m.start - m.at) * TICKS) })),
   }));
 }
@@ -546,6 +680,11 @@ function writeReport(root, projectName, plan, packResult, opts) {
   if (pr.error) problems.push(pr.error);
   (pr.adjustFailed || []).forEach((f) => problems.push('Clip timing not updated: "' + f.clip + '" on ' + f.track + ' in "' + f.seq + '" — ' + f.reason));
   (pr.relinkFailed || []).forEach((f) => problems.push('Could not relink "' + f.name + '"' + (f.reason ? ' — ' + f.reason : '')));
+  if (pr.seqFailed && pr.seqFailed.length) problems.push('Could not remove these sequences from the archive copy: ' + pr.seqFailed.join(', '));
+  if (pr.cleanError) problems.push('Unused items were not removed: ' + pr.cleanError);
+  (pr.proxyFailed || []).forEach((n) => problems.push('Proxy was copied but could not be attached to "' + n + '"'));
+  (pr.proxyStale || []).forEach((n) => problems.push('"' + n + '" was trimmed but still has its old full-length proxy attached. Detach the proxy in the archive copy.'));
+  plan.filter((e) => e.aeFiles && e.aeFiles.length && e.done).forEach((e) => problems.push('After Effects: ' + e.name + ' still points at the original footage. Open it from the archive and, if footage shows missing, relink one file from "' + path.basename(e.aeDir) + '" and After Effects finds the rest.'));
   plan.filter((e) => e.action === 'missing').forEach((e) => problems.push('Missing on disk: ' + e.src));
   plan.filter((e) => e.error).forEach((e) => problems.push('Error with ' + e.name + ': ' + e.error));
 
@@ -571,4 +710,4 @@ ${rows.map((r) => `<tr><td>${esc(r.file)}<br><code>${esc(r.src)}</code></td><td>
   return { htmlPath, problems, before, after };
 }
 
-export { TICKS, stopAll, freeSpace, thumb, findFFmpeg, probe, buildPlan, summarize, execute, relinkPlan, writeReport, fmtBytes, fmtTime, category };
+export { TICKS, stopAll, freeSpace, thumb, resolveUsage, aepFootage, findFFmpeg, probe, buildPlan, summarize, execute, relinkPlan, writeReport, fmtBytes, fmtTime, category };
