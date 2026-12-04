@@ -170,6 +170,17 @@ function groupSpans(spans, handles, mode) {
   return out;
 }
 
+/** Where things go inside the archive folder, for a layout. 'studio' = 01_Asset / 02_Raw / 03_PP. */
+function archiveDirs(root, layout) {
+  if (layout === 'studio') {
+    const pp = path.join(root, '03_PP');
+    return { project: pp, report: path.join(pp, 'Report'), asset: path.join(root, '01_Asset'), raw: path.join(root, '02_Raw'), proxies: path.join(root, '01_Asset', 'Proxies') };
+  }
+  const media = path.join(root, 'Media');
+  return { project: path.join(root, 'Project'), report: path.join(root, 'Report'), asset: media, raw: media, proxies: path.join(media, 'Proxies') };
+}
+const inRawFolder = (p) => path.dirname(p).split(/[\\/]/).some((seg) => /^(\d+[ _-]*)?raw( files?| footage)?$/i.test(seg));
+
 /** Chosen sequences plus everything nested inside them. */
 function withNested(scan, chosen) {
   const byId = new Map(scan.seqs.map((q) => [q.id, q]));
@@ -245,6 +256,7 @@ async function buildPlan(items, opts, ff, onProgress, signal) {
     if (!g) { g = { path: it.path, names: [], used: null, offline: false, bin: it.bin || '', proxy: '' }; byPath.set(it.path, g); }
     g.names.push(it.name);
     if (it.proxy && !g.proxy) g.proxy = it.proxy;
+    if (it.can === false) g.locked = true;
     g.offline = g.offline || it.offline;
     if (it.used) {
       if (g.used) continue; // same file, same usage: resolveUsage already merged it per path
@@ -285,10 +297,16 @@ async function buildPlan(items, opts, ff, onProgress, signal) {
 
     e.size = fs.statSync(g.path).size;
     e.estSize = e.size;
-    if (opts.aeFootage && e.category === 'After Effects') {
-      e.aeFiles = aepFootage(g.path);
-      e.extra = e.aeFiles.reduce((t, x) => t + x.size, 0);
-      e.note = e.aeFiles.length ? e.aeFiles.length + ' footage file' + (e.aeFiles.length === 1 ? '' : 's') + ' from this comp project copied next to it' : 'No footage files found inside this project';
+    if (g.locked) {
+      // Premiere won't let a script point these at a new file: copy them along, leave the link alone.
+      e.locked = true;
+      e.mgt = ext(g.path) === 'aegraphic';
+      if (e.mgt) e.category = 'Graphics';
+      e.note = (e.mgt ? 'Motion graphics template media' : 'After Effects linked comp' + (g.names.length > 1 ? 's (' + g.names.length + ')' : ''))
+        + ': copied into the archive, but the archive project still points at the original (Premiere does not let scripts relink these)';
+    }
+    if (opts.aeFootage !== false && e.category === 'After Effects') {
+      e.aeFiles = aepFootage(g.path).filter((x) => x.path !== g.path && EXT.ae.indexOf(ext(x.path)) < 0);
     }
     if (opts.proxies && g.proxy && fs.existsSync(g.proxy)) {
       e.proxy = g.proxy;
@@ -343,7 +361,40 @@ async function buildPlan(items, opts, ff, onProgress, signal) {
       : 'Keeps ' + fmtTime(pieces[0].start) + ' \u2013 ' + fmtTime(pieces[0].end) + ' of ' + fmtTime(info.duration);
     if (g.proxy && !opts.proxies) e.note += ' \u00b7 its proxy would no longer match, so Pack detaches it in the archive copy';
   }
+  // Footage inside After Effects projects. A file Premiere also packs is not copied twice, and it
+  // is kept whole there, because the comp may use parts of it the timeline doesn't.
+  const bySrc = new Map(plan.map((e) => [e.src, e]));
+  for (const e of plan) {
+    if (!e.aeFiles || e.action === 'missing' || e.action === 'skip') continue;
+    const base = path.dirname(e.src);
+    let own = 0, shared = 0;
+    for (const x of e.aeFiles) {
+      const o = bySrc.get(x.path);
+      if (o && o !== e && o.action !== 'missing' && o.action !== 'skip') {
+        x.shared = true; shared++;
+        if (o.action === 'trim') {
+          o.action = 'copy'; o.estSize = o.size; o.canTrim = false; o.pieces = null;
+          o.note = 'Kept whole: the After Effects project ' + e.name + ' uses it too';
+        } else if (o.canTrim) { o.canTrim = false; }
+        continue;
+      }
+      const rel = path.relative(base, x.path);
+      x.rel = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : '';
+      own++;
+      e.extra = (e.extra || 0) + x.size;
+    }
+    const own2 = e.aeFiles.filter((x) => !x.shared);
+    const bit = own ? own + ' file' + (own === 1 ? '' : 's') + ' used inside this After Effects project come along' + (shared ? ' (' + shared + ' more are already in the archive)' : '') : shared ? 'Its ' + shared + ' footage file' + (shared === 1 ? ' is' : 's are') + ' already in the archive' : 'No footage files found inside this project';
+    e.note = e.note ? e.note + ' \u00b7 ' + bit : bit;
+    e.aeFiles = own2;
+  }
   for (const e of plan) if (e.extra && e.action !== 'missing' && e.action !== 'skip') { e.size += e.extra; e.estSize += e.extra; }
+  // Raw = the client's original recording: anything kept in a folder called "raw". If the project
+  // has no such folder, footage that sits on V1 with its own sound counts as raw.
+  const media = plan.filter((e) => e.category === 'Footage' || e.category === 'Audio');
+  const byFolder = media.filter((e) => inRawFolder(e.src));
+  const raws = byFolder.length ? byFolder : media.filter((e) => e.category === 'Footage' && e.used && (e.used.tracks || []).indexOf('V1') >= 0 && (e.used.tracks || []).some((t) => t.charAt(0) === 'A'));
+  raws.forEach((e) => { e.raw = true; });
   return plan;
 }
 
@@ -511,7 +562,8 @@ function freeSpace(dir) {
  * ones overlap. onProgress({done, total, active:[{name, action}], frac, bytes, bytesTotal, speed, eta}).
  */
 async function execute(plan, root, opts, ff, onProgress, signal) {
-  const mediaRoot = path.join(root, 'Media');
+  const D = archiveDirs(root, opts.layout);
+  const mediaRoot = D.asset;
   const taken = new Set();
   const work = plan.filter((e) => ['trim', 'copy', 'sequence'].includes(e.action));
 
@@ -520,25 +572,37 @@ async function execute(plan, root, opts, ff, onProgress, signal) {
   const root0 = layout === 'disk' ? commonDir(work.map((e) => path.dirname(e.src))) : '';
   for (const e of work) {
     let dir = mediaRoot;
-    if (layout === 'type') dir = path.join(mediaRoot, e.category);
+    if (layout === 'studio') dir = e.category === 'After Effects' ? D.project : e.raw ? D.raw : path.join(D.asset, e.category);
+    else if (layout === 'type') dir = path.join(mediaRoot, e.category);
     else if (layout === 'bins') dir = path.join(mediaRoot, ...String(e.bin || '').split('/').filter(Boolean).map(cleanName));
     else if (layout === 'disk') { const rel = path.relative(root0, path.dirname(e.src)); dir = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? path.join(mediaRoot, rel) : mediaRoot; }
     fs.mkdirSync(dir, { recursive: true });
+    if (e.mgt) { // where Premiere itself keeps template media: next to the project file
+      dir = path.join(D.project, 'Motion Graphics Template Media', cleanName(path.basename(path.dirname(e.src))));
+      fs.mkdirSync(dir, { recursive: true });
+    }
     if (e.action === 'sequence') {
       e.seqDir = path.join(dir, uniqueName(taken, dir, e.seqPrefix + '_seq'));
       e.dest = path.join(e.seqDir, path.basename(e.src));
     } else {
-      e.dest = path.join(dir, uniqueName(taken, dir, e.outName || e.name));
+      e.dest = path.join(dir, uniqueName(taken, dir, e.locked ? e.name : e.outName || e.name));
     }
     if (e.proxy) {
-      const pdir = path.join(root, 'Media', 'Proxies');
+      const pdir = D.proxies;
       fs.mkdirSync(pdir, { recursive: true });
       e.proxyDest = path.join(pdir, uniqueName(taken, pdir, path.basename(e.proxy)));
     }
     if (e.aeFiles && e.aeFiles.length) {
-      const adir = path.join(dir, path.basename(e.dest, path.extname(e.dest)) + ' footage');
-      e.aeFiles.forEach((x) => { x.dest = path.join(adir, uniqueName(taken, adir, path.basename(x.path))); });
+      // Files from the .aep's own folder keep their place next to it, so After Effects finds them
+      // by itself. The rest go in one folder.
+      const adir = layout === 'studio' ? path.join(D.asset, 'After Effects') : path.join(dir, path.basename(e.dest, path.extname(e.dest)) + ' footage');
+      e.aeFiles.forEach((x) => {
+        const near = x.rel ? path.join(dir, x.rel) : '';
+        if (near && !taken.has(near.toLowerCase())) { taken.add(near.toLowerCase()); x.dest = near; x.near = true; }
+        else x.dest = path.join(adir, uniqueName(taken, adir, path.basename(x.path)));
+      });
       e.aeDir = adir;
+      e.aeFar = e.aeFiles.filter((x) => !x.near).length;
     }
   }
 
@@ -591,11 +655,10 @@ async function execute(plan, root, opts, ff, onProgress, signal) {
           catch (x) { e.proxyDest = null; e.note += ' \u00b7 proxy could not be copied (' + String(x.message || x) + ')'; }
         }
         if (e.aeDir) {
-          fs.mkdirSync(e.aeDir, { recursive: true });
           let ok = 0;
           for (const x of e.aeFiles) {
             if (signal && signal.stopped) throw new Error(STOPPED);
-            try { await fs.promises.copyFile(x.path, x.dest); ok++; e.finalSize += x.size; } catch (y) {}
+            try { fs.mkdirSync(path.dirname(x.dest), { recursive: true }); await fs.promises.copyFile(x.path, x.dest); ok++; e.finalSize += x.size; } catch (y) {}
           }
           e.aeCopied = ok;
         }
@@ -646,7 +709,7 @@ async function thumb(ff, e) {
 
 function relinkPlan(plan) {
   // pieces: source range [a, b] (ticks) now lives `off` ticks earlier in the archived file
-  return plan.filter((e) => e.done).map((e) => ({
+  return plan.filter((e) => e.done && !e.locked).map((e) => ({
     orig: e.src, newPath: e.dest, proxy: e.proxyDest || '',
     pieces: (e.map || []).map((m) => ({ a: Math.round(m.start * TICKS), b: Math.round(m.end * TICKS), off: Math.round((m.start - m.at) * TICKS) })),
   }));
@@ -657,15 +720,18 @@ function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({
 function csvCell(s) { s = String(s == null ? '' : s); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }
 
 function writeReport(root, projectName, plan, packResult, opts) {
-  const dir = path.join(root, 'Report');
+  const dir = archiveDirs(root, opts.layout).report;
   fs.mkdirSync(dir, { recursive: true });
   const done = plan.filter((e) => e.done);
   const before = done.reduce((s, e) => s + e.size, 0);
   const after = done.reduce((s, e) => s + (e.finalSize || 0), 0);
   const label = { trim: 'Trimmed', copy: 'Copied', sequence: 'Copied (sequence)', missing: 'Missing', skip: 'Not packed' };
+  const locked = plan.filter((e) => e.locked && e.done);
+  const lockedComps = locked.filter((e) => !e.mgt).reduce((t, e) => t + e.names.length, 0);
+  const lockedMgt = locked.filter((e) => e.mgt).reduce((t, e) => t + e.names.length, 0);
 
   const rows = plan.map((e) => ({
-    file: e.name, category: e.category, action: e.error ? 'Error' : label[e.action],
+    file: e.name, category: e.category, action: e.error ? 'Error' : e.locked ? 'Copied (link unchanged)' : label[e.action],
     before: e.size, after: e.done ? e.finalSize : '', note: e.error || e.note,
     sequences: e.used ? e.used.seqs.join(', ') : '', src: e.src, dest: e.dest || '',
   }));
@@ -680,11 +746,13 @@ function writeReport(root, projectName, plan, packResult, opts) {
   if (pr.error) problems.push(pr.error);
   (pr.adjustFailed || []).forEach((f) => problems.push('Clip timing not updated: "' + f.clip + '" on ' + f.track + ' in "' + f.seq + '" — ' + f.reason));
   (pr.relinkFailed || []).forEach((f) => problems.push('Could not relink "' + f.name + '"' + (f.reason ? ' — ' + f.reason : '')));
+  if (lockedComps) problems.push(lockedComps + ' After Effects linked comp' + (lockedComps === 1 ? '' : 's') + ' (from ' + locked.filter((e) => !e.mgt).map((e) => e.name).join(', ') + ') still point at the original .aep. Premiere does not let scripts relink Dynamic Link comps. They work on this computer; before sending the archive to someone else, select them in the archive project, right-click > Link Media, and choose the copy in the archive.');
+  if (lockedMgt) problems.push(lockedMgt + ' motion graphics template item' + (lockedMgt === 1 ? ' still points' : 's still point') + ' at the original template media. A copy is next to the archive project in "Motion Graphics Template Media".');
   if (pr.seqFailed && pr.seqFailed.length) problems.push('Could not remove these sequences from the archive copy: ' + pr.seqFailed.join(', '));
   if (pr.cleanError) problems.push('Unused items were not removed: ' + pr.cleanError);
   (pr.proxyFailed || []).forEach((n) => problems.push('Proxy was copied but could not be attached to "' + n + '"'));
   (pr.proxyStale || []).forEach((n) => problems.push('"' + n + '" was trimmed but still has its old full-length proxy attached. Detach the proxy in the archive copy.'));
-  plan.filter((e) => e.aeFiles && e.aeFiles.length && e.done).forEach((e) => problems.push('After Effects: ' + e.name + ' still points at the original footage. Open it from the archive and, if footage shows missing, relink one file from "' + path.basename(e.aeDir) + '" and After Effects finds the rest.'));
+  plan.filter((e) => e.aeFar && e.done).forEach((e) => problems.push('After Effects: ' + e.aeFar + ' file' + (e.aeFar === 1 ? '' : 's') + ' used by ' + e.name + ' came from other folders and ' + (e.aeFar === 1 ? 'is' : 'are') + ' now in "' + path.basename(path.dirname(e.aeDir)) + '/' + path.basename(e.aeDir) + '". When you open the archived .aep, relink one of them and After Effects finds the rest.'));
   plan.filter((e) => e.action === 'missing').forEach((e) => problems.push('Missing on disk: ' + e.src));
   plan.filter((e) => e.error).forEach((e) => problems.push('Error with ' + e.name + ': ' + e.error));
 
@@ -710,4 +778,4 @@ ${rows.map((r) => `<tr><td>${esc(r.file)}<br><code>${esc(r.src)}</code></td><td>
   return { htmlPath, problems, before, after };
 }
 
-export { TICKS, stopAll, freeSpace, thumb, resolveUsage, aepFootage, findFFmpeg, probe, buildPlan, summarize, execute, relinkPlan, writeReport, fmtBytes, fmtTime, category };
+export { TICKS, stopAll, archiveDirs, freeSpace, thumb, resolveUsage, aepFootage, findFFmpeg, probe, buildPlan, summarize, execute, relinkPlan, writeReport, fmtBytes, fmtTime, category };

@@ -121,7 +121,10 @@
             if (!p2) continue;
             var off = false;
             try { off = it.isOffline(); } catch (e) {}
-            items.push({ name: it.name, path: p2, bin: list[i].bin, offline: off, proxy: proxyOf(it) });
+            // Dynamic Link comps and motion graphics template media can't be relinked by a script
+            var can = true;
+            try { can = !!it.canChangeMediaPath(); } catch (eCan) {}
+            items.push({ name: it.name, path: p2, bin: list[i].bin, offline: off, proxy: proxyOf(it), can: can });
         }
         var seqs = allSeqs(proj), byNode = {}, out = [];
         for (var s = 0; s < seqs.length; s++) { try { byNode[nodeOf(seqs[s].projectItem)] = seqId(seqs[s]); } catch (e3) {} }
@@ -157,7 +160,7 @@
     // In the archive copy: drop unchosen sequences, shift clips on trimmed files, relink, attach
     // proxies, clear out what isn't used, save. The original project is only saved, never changed.
     api.pack = function (a) {
-        var res = { adjusted: 0, relinked: 0, adjustFailed: [], relinkFailed: [], seqRemoved: 0, seqFailed: [], removed: 0, cleanError: "", proxies: 0, proxyFailed: [], proxyStale: [] };
+        var res = { adjusted: 0, relinked: 0, locked: 0, adjustFailed: [], relinkFailed: [], seqRemoved: 0, seqFailed: [], removed: 0, cleanError: "", proxies: 0, proxyFailed: [], proxyStale: [] };
         var f = new File(a.planFile);
         f.encoding = "UTF-8";
         if (!f.open("r")) throw new Error("Couldn't read the pack plan. Try again.");
@@ -233,7 +236,8 @@
             try {
                 var can = true;
                 try { can = it.canChangeMediaPath(); } catch (eC) {}
-                if (can) it.changeMediaPath(e3.newPath, true);
+                if (!can) { res.locked++; continue; }
+                it.changeMediaPath(e3.newPath, true);
                 if (samePath(mediaPath(it), e3.newPath)) {
                     res.relinked++;
                     if (trimmed) { try { it.clearInPoint(); it.clearOutPoint(); } catch (e4) {} }
@@ -277,7 +281,7 @@
     api.info = function () { return { project: app.project ? app.project.name : "", path: app.project ? app.project.path : "" }; };
 
     $.HarshPack = {
-        version: 3,
+        version: 4,
         call: function (name, arg) {
             try {
                 if (!api[name]) throw new Error("Unknown command: " + name);

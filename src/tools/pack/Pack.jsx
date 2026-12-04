@@ -27,8 +27,9 @@ const PRESETS = [
   { id: "copy", name: "Copy whole", help: "Nothing is trimmed. Collects every used file and relinks a copy of the project.", set: { trim: false, split: "far", wholeBroll: false }, handles: 5 },
 ];
 const SPLITS = [["off", "Off"], ["far", "Far apart"], ["tight", "Every use"]];
-const LAYOUTS = [["type", "By type"], ["bins", "Bins"], ["disk", "Disk"], ["flat", "Flat"]];
+const LAYOUTS = [["studio", "01/02/03"], ["type", "By type"], ["bins", "Bins"], ["disk", "Disk"], ["flat", "Flat"]];
 const LAYOUT_HELP = {
+  studio: "01_Asset (all assets), 02_Raw (raw files) and 03_PP (project files), like your project folders.",
   type: "Footage, Audio, Graphics and After Effects folders.",
   bins: "Same folders as your bins in the Project panel.",
   disk: "Same folders the files are in on disk now.",
@@ -46,7 +47,7 @@ const FILTERS = [
 // B-roll: footage that only ever sits above V1
 const isBroll = (e) => e.category === "Footage" && !!e.used && (e.used.tracks || []).some((t) => t.charAt(0) === "V") && (e.used.tracks || []).indexOf("V1") < 0;
 const splitOf = (o) => (o.split === false ? "off" : o.split === true || o.split == null ? "far" : o.split);
-const layoutOf = (o) => o.layout || (o.organize === false ? "flat" : "type");
+const layoutOf = (o) => o.layout || "studio";
 const ACTION_LABEL = { trim: "Trim", copy: "Copy", sequence: "Copy", missing: "Missing", skip: "Not packed" };
 const TAG_CLASS = { Footage: "video", Audio: "music", Graphics: "mogrt", "After Effects": "ae", Other: "" };
 const GROUPS = ["Footage", "Audio", "Graphics", "After Effects", "Other"];
@@ -119,6 +120,7 @@ function FileRow({ e, ff, open, toggle, setWhole, locked }) {
           <span className="row-word">{e.name}</span>
           <span className="row-where">
             {e.action === "missing" ? <span className="bad-text">Not found</span> : <span className="num">{E.fmtBytes(e.size)}{after != null && after !== e.size ? " → " + (e.done ? "" : "~") + E.fmtBytes(after) : ""}</span>}
+            {e.raw && <span className="tag">Raw</span>}
             {e.used && e.used.seqs.length > 0 && <span className="trunc">{e.used.seqs.join(", ")}</span>}
           </span>
           {(e.action === "trim" || e.keepStart != null) && <UseStrip e={e} />}
@@ -274,7 +276,8 @@ export default function Pack({ report = () => {} }) {
     const root = path.join(dest, projName.replace(/[\/\\:*?"<>|]/g, "-") + "_Archive_" + stamp());
     const o = { ...opts, split, layout, handles, parallel: lanes };
     try {
-      fs.mkdirSync(path.join(root, "Project"), { recursive: true });
+      const dirs = E.archiveDirs(root, layout);
+      fs.mkdirSync(dirs.project, { recursive: true });
       const work = plan.map((e) => ({ ...e }));
       await E.execute(work, root, o, ff, (p) => setProg({
         frac: p.frac * 0.92,
@@ -288,7 +291,7 @@ export default function Pack({ report = () => {} }) {
       setProg({ frac: 0.95, label: "Saving the archive project and relinking…" });
       const planFile = path.join(os.tmpdir(), "frameshift-pack-" + Date.now() + ".json");
       fs.writeFileSync(planFile, JSON.stringify(E.relinkPlan(work)));
-      const newProject = path.join(root, "Project", projName + "_Archive.prproj");
+      const newProject = path.join(dirs.project, projName + "_Archive.prproj");
       let res;
       try { res = await call("pack", { planFile, newProject, expectProject: scan.projectPath, keepSeqs: allSeqs ? [] : seqIds, clean: !!opts.clean }); }
       catch (e) { res = { error: e.message, adjusted: 0, relinked: 0, adjustFailed: [], relinkFailed: [] }; }
@@ -326,7 +329,7 @@ export default function Pack({ report = () => {} }) {
       {plan && !editSetup ? (
         <div className="setup-line">
           <span className="grow trunc" title={dest}>
-            {(preset !== "custom" ? PRESETS.find((p) => p.id === preset).name : opts.trim ? "Custom, " + handles + "s handles" : "No trim") + ", " + LAYOUTS.find((l) => l[0] === layout)[1].toLowerCase()
+            {(preset !== "custom" ? PRESETS.find((p) => p.id === preset).name : opts.trim ? "Custom, " + handles + "s handles" : "No trim") + ", " + LAYOUTS.find((l) => l[0] === layout)[1].toLowerCase() + (layout === "studio" ? " folders" : "")
               + (opts.proxies ? ", proxies" : "") + (opts.clean ? ", clean" : "") + " \u2192 " + (dest ? path.basename(dest) : "no folder")}
           </span>
           <button className="ghost tight" disabled={busy || phase === "done"} onClick={() => setEditSetup(true)}>Change</button>
@@ -353,7 +356,7 @@ export default function Pack({ report = () => {} }) {
             <button className={"chip" + (opts.trim ? " on" : "")} aria-pressed={!!opts.trim} disabled={busy} onClick={() => setOpt("trim", !opts.trim)}>Trim unused footage</button>
             <button className={"chip" + (opts.trim && opts.wholeBroll ? " on" : "")} aria-pressed={!!opts.wholeBroll} disabled={busy || !opts.trim} title="Footage that only sits above V1 is copied whole, so its timing can still be changed" onClick={() => setOpt("wholeBroll", !opts.wholeBroll)}>Keep B-roll whole</button>
             <button className={"chip" + (opts.proxies ? " on" : "")} aria-pressed={!!opts.proxies} disabled={busy} title="Copies attached proxies into Media/Proxies and keeps them attached. Clips with a proxy are copied whole." onClick={() => setOpt("proxies", !opts.proxies)}>Include proxies</button>
-            <button className={"chip" + (opts.aeFootage ? " on" : "")} aria-pressed={!!opts.aeFootage} disabled={busy} title="Also copies the footage used inside linked After Effects projects, next to the .aep" onClick={() => setOpt("aeFootage", !opts.aeFootage)}>AE comp footage</button>
+            <button className={"chip" + (opts.aeFootage !== false ? " on" : "")} aria-pressed={opts.aeFootage !== false} disabled={busy} title="Also copies the icons, images and footage used inside linked After Effects projects" onClick={() => setOpt("aeFootage", opts.aeFootage === false)}>AE comp footage</button>
             <button className={"chip" + (opts.rename ? " on" : "")} aria-pressed={!!opts.rename} disabled={busy} title="Archived files are named after the clip's name in the Project panel" onClick={() => setOpt("rename", !opts.rename)}>Name from project</button>
             <button className={"chip" + (opts.clean ? " on" : "")} aria-pressed={!!opts.clean} disabled={busy} title="Removes clips no packed sequence uses from the archive copy of the project" onClick={() => change(() => setOpts({ ...opts, clean: !opts.clean, includeUnused: opts.clean ? opts.includeUnused : false }))}>Clean archive project</button>
             <button className={"chip" + (opts.includeUnused && !opts.clean ? " on" : "")} aria-pressed={!!opts.includeUnused} disabled={busy || !!opts.clean} onClick={() => setOpt("includeUnused", !opts.includeUnused)}>Copy unused media</button>
