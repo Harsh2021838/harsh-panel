@@ -10,6 +10,7 @@ import { Folder, Scissors, Copy, Close, Caret } from "../../icons.jsx";
 import * as E from "./engine.js";
 
 const call = makeHost("pack.jsx", "HarshPack");
+const tidyHost = makeHost("tidy.jsx", "HarshTidy"); // Pack tidies the archive copy's bins with it
 const fs = nodeRequire("fs"), path = nodeRequire("path"), os = nodeRequire("os");
 
 const KEY = "harsh.pack.";
@@ -293,7 +294,9 @@ export default function Pack({ report = () => {} }) {
       fs.writeFileSync(planFile, JSON.stringify(E.relinkPlan(work)));
       const newProject = path.join(dirs.project, projName + "_Archive.prproj");
       let res;
-      try { res = await call("pack", { planFile, newProject, expectProject: scan.projectPath, keepSeqs: allSeqs ? [] : seqIds, clean: !!opts.clean }); }
+      const tidy = opts.tidy !== false;
+      if (tidy) { try { await tidyHost("ping"); } catch (e) {} }
+      try { res = await call("pack", { planFile, newProject, expectProject: scan.projectPath, keepSeqs: allSeqs ? [] : seqIds, clean: !!opts.clean, tidy }); }
       catch (e) { res = { error: e.message, adjusted: 0, relinked: 0, adjustFailed: [], relinkFailed: [] }; }
       try { fs.unlinkSync(planFile); } catch (e) {}
 
@@ -359,6 +362,7 @@ export default function Pack({ report = () => {} }) {
             <button className={"chip" + (opts.aeFootage !== false ? " on" : "")} aria-pressed={opts.aeFootage !== false} disabled={busy} title="Also copies the icons, images and footage used inside linked After Effects projects" onClick={() => setOpt("aeFootage", opts.aeFootage === false)}>AE comp footage</button>
             <button className={"chip" + (opts.rename ? " on" : "")} aria-pressed={!!opts.rename} disabled={busy} title="Archived files are named after the clip's name in the Project panel" onClick={() => setOpt("rename", !opts.rename)}>Name from project</button>
             <button className={"chip" + (opts.clean ? " on" : "")} aria-pressed={!!opts.clean} disabled={busy} title="Removes clips no packed sequence uses from the archive copy of the project" onClick={() => change(() => setOpts({ ...opts, clean: !opts.clean, includeUnused: opts.clean ? opts.includeUnused : false }))}>Clean archive project</button>
+            <button className={"chip" + (opts.tidy !== false ? " on" : "")} aria-pressed={opts.tidy !== false} disabled={busy} title="The archive copy's Project panel is sorted into 01_Asset, 02_Raw, 03_Sequence, 04_Audio, 05_Graphics(comp)" onClick={() => setOpt("tidy", opts.tidy === false)}>Tidy bins</button>
             <button className={"chip" + (opts.includeUnused && !opts.clean ? " on" : "")} aria-pressed={!!opts.includeUnused} disabled={busy || !!opts.clean} onClick={() => setOpt("includeUnused", !opts.includeUnused)}>Copy unused media</button>
           </div>
 
@@ -483,7 +487,7 @@ export default function Pack({ report = () => {} }) {
               {result.problems.length > 4 && <div>{"+ " + (result.problems.length - 4) + " more in the report"}</div>}
             </div>
           )}
-          {(result.res.seqRemoved > 0 || result.res.removed > 0 || result.res.proxies > 0) && <p className="help">{[result.res.seqRemoved ? plural(result.res.seqRemoved, "sequence") + " removed" : "", result.res.removed ? plural(result.res.removed, "unused item") + " removed" : "", result.res.proxies ? plural(result.res.proxies, "proxy", "proxies") + " attached" : ""].filter(Boolean).join(" \u00B7 ") + " in the archive copy."}</p>}
+          {(result.res.seqRemoved > 0 || result.res.removed > 0 || result.res.proxies > 0 || result.res.tidy) && <p className="help">{[result.res.seqRemoved ? plural(result.res.seqRemoved, "sequence") + " removed" : "", result.res.removed ? plural(result.res.removed, "unused item") + " removed" : "", result.res.proxies ? plural(result.res.proxies, "proxy", "proxies") + " attached" : "", result.res.tidy ? "bins tidied" : ""].filter(Boolean).join(" \u00B7 ") + " in the archive copy."}</p>}
           {!result.res.error && <p className="help">Premiere has the archive copy open now. Scrub it once before you delete anything.</p>}
           <div className="summary-acts">
             <button className="primary" onClick={() => lib("openFolder", { path: result.root }).catch((e) => setErr(e.message))}><Folder size={14} /> Open archive</button>

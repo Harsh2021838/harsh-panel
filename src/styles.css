@@ -711,3 +711,9 @@ input[type="checkbox"] { accent-color: var(--mark); margin: 0; width: 13px; heig
 .pack-more .caret { display: inline-grid; place-items: center; transform: rotate(-90deg); transition: transform 0.12s; }
 .pack-more .caret.open { transform: none; }
 .pack-options { display: flex; flex-direction: column; gap: 10px; padding: 10px; border-radius: 8px; background: var(--sunk); }
+
+/* -------------------------------------------------------------- Tidy */
+.tidy-rows { margin: 0; }
+.tidy-row .row-head { padding: 7px 2px; cursor: default; }
+.tidy-row .row-head:hover { background: none; }
+.tidy-count { margin-left: 8px; color: var(--ink-3); font-weight: 500; }

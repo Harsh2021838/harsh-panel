@@ -18,9 +18,11 @@ import GapQC from "./tools/gap-qc/GapQC.jsx";
 import AudioQC from "./tools/audio-qc/AudioQC.jsx";
 import CompVault from "./tools/comp-vault/CompVault.jsx";
 import Pack from "./tools/pack/Pack.jsx";
+import Tidy from "./tools/tidy/Tidy.jsx";
+import { Folder as FolderIcon } from "./icons.jsx";
 import "./styles.css";
 
-const VERSION = "2.30.1";
+const VERSION = "2.31.0";
 
 // The four sections. Add a tool by putting it in a section's `tools` list
 // (or drop a plugin file into /plugins, see plugins/README.md).
@@ -30,6 +32,7 @@ const SECTIONS = [
     { id: "sound-kit", name: "Sound Kit", description: "Each client's SFX and BGM, levelled and coloured, placed in one click", icon: () => <Wave size={18} />, hosts: ["PPRO"], fill: true, Component: SoundKit },
     { id: "ease-graph", name: "Ease Graph", description: "After Effects-style value and speed graphs for Premiere keyframes, with Smart ease", icon: () => <EaseIcon size={18} />, hosts: ["PPRO"], fill: true, Component: EaseGraph },
     { id: "pack", name: "Pack", description: "Archive a project: collect its media, trim what isn\u2019t used, relink a copy", icon: PackIcon, hosts: ["PPRO"], Component: Pack },
+    { id: "tidy", name: "Tidy", description: "One click sorts the Project panel into 01_Asset, 02_Raw, 03_Sequence, 04_Audio, 05_Graphics(comp)", icon: () => <FolderIcon size={18} />, hosts: ["AEFT", "PPRO"], Component: Tidy },
   ] },
   { id: "assets", name: "Assets", icon: Image, screen: "assets", tools: [] },
   { id: "client-dna", name: "Client DNA", icon: Helix, screen: "dna", tools: [] },

@@ -267,6 +267,13 @@
                 tmp.deleteBin();
             } catch (e9) { res.cleanError = String(e9.message || e9); res.removed = 0; }
         }
+        // 5) sort the archive copy's Project panel into the standard bins (jsx/tidy.jsx)
+        if (a.tidy) {
+            try {
+                if (!$.HarshTidy || !$.HarshTidy.tidyProject) throw new Error("Tidy isn't loaded");
+                res.tidy = $.HarshTidy.tidyProject(proj);
+            } catch (eT) { res.tidyError = String(eT.message || eT); }
+        }
         proj.save();
         res.projectPath = proj.path;
         return res;
@@ -281,7 +288,7 @@
     api.info = function () { return { project: app.project ? app.project.name : "", path: app.project ? app.project.path : "" }; };
 
     $.HarshPack = {
-        version: 4,
+        version: 5,
         call: function (name, arg) {
             try {
                 if (!api[name]) throw new Error("Unknown command: " + name);

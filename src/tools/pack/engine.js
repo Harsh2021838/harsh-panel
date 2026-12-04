@@ -755,7 +755,8 @@ function writeReport(root, projectName, plan, packResult, opts) {
   if (lockedComps) problems.push(lockedComps + ' After Effects linked comp' + (lockedComps === 1 ? '' : 's') + ' (from ' + locked.filter((e) => !e.mgt).map((e) => e.name).join(', ') + ') still point at the original .aep. Premiere does not let scripts relink Dynamic Link comps. They work on this computer; before sending the archive to someone else, select them in the archive project, right-click > Link Media, and choose the copy in the archive.');
   if (lockedMgt) problems.push(lockedMgt + ' motion graphics template item' + (lockedMgt === 1 ? ' still points' : 's still point') + ' at the original template media. A copy is next to the archive project in "Motion Graphics Template Media".');
   if (pr.seqFailed && pr.seqFailed.length) problems.push('Could not remove these sequences from the archive copy: ' + pr.seqFailed.join(', '));
-  if (pr.cleanError) problems.push('Unused items were not removed: ' + pr.cleanError);
+  if (pr.tidyError) problems.push('Bins in the archive copy were not tidied: ' + pr.tidyError);
+    if (pr.cleanError) problems.push('Unused items were not removed: ' + pr.cleanError);
   (pr.proxyFailed || []).forEach((n) => problems.push('Proxy was copied but could not be attached to "' + n + '"'));
   (pr.proxyStale || []).forEach((n) => problems.push('"' + n + '" was trimmed but still has its old full-length proxy attached. Detach the proxy in the archive copy.'));
   plan.filter((e) => e.aeFar && e.done).forEach((e) => problems.push('After Effects: ' + e.aeFar + ' file' + (e.aeFar === 1 ? '' : 's') + ' used by ' + e.name + ' came from other folders and ' + (e.aeFar === 1 ? 'is' : 'are') + ' now in "' + path.basename(path.dirname(e.aeDir)) + '/' + path.basename(e.aeDir) + '". When you open the archived .aep, relink one of them and After Effects finds the rest.'));
