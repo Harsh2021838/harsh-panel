@@ -390,10 +390,16 @@ async function buildPlan(items, opts, ff, onProgress, signal) {
   }
   for (const e of plan) if (e.extra && e.action !== 'missing' && e.action !== 'skip') { e.size += e.extra; e.estSize += e.extra; }
   // Raw = the client's original recording: anything kept in a folder called "raw". If the project
-  // has no such folder, footage that sits on V1 with its own sound counts as raw.
-  const media = plan.filter((e) => e.category === 'Footage' || e.category === 'Audio');
+  // has no such folder, it is the footage that fills most of V1 (the main camera).
+  const media = plan.filter((e) => (e.category === 'Footage' || e.category === 'Audio') && e.action !== 'missing' && e.action !== 'skip');
   const byFolder = media.filter((e) => inRawFolder(e.src));
-  const raws = byFolder.length ? byFolder : media.filter((e) => e.category === 'Footage' && e.used && (e.used.tracks || []).indexOf('V1') >= 0 && (e.used.tracks || []).some((t) => t.charAt(0) === 'A'));
+  let raws = byFolder;
+  if (!raws.length) {
+    const usedFor = (e) => (e.used.spans || []).reduce((t, x) => t + Math.abs(x[1] - x[0]), 0);
+    const onV1 = media.filter((e) => e.category === 'Footage' && e.used && (e.used.tracks || []).indexOf('V1') >= 0);
+    const top = Math.max(0, ...onV1.map(usedFor));
+    raws = top > 0 ? onV1.filter((e) => usedFor(e) >= top * 0.5) : [];
+  }
   raws.forEach((e) => { e.raw = true; });
   return plan;
 }

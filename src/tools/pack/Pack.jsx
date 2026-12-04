@@ -272,7 +272,7 @@ export default function Pack({ report = () => {} }) {
     if (!dest || !fs.existsSync(dest)) { setErr("Choose where the archive should go first."); setPhase("ready"); return; }
     setPhase("packing"); t0.current = Date.now();
     signal.current = { stopped: false };
-    const projName = String(scan.projectName || "Project").replace(/\.prproj$/i, "");
+    const projName = String(scan.projectName || "Project").replace(/\.prproj$/i, "").replace(/(_Archive)+$/i, "") || "Project";
     const root = path.join(dest, projName.replace(/[\/\\:*?"<>|]/g, "-") + "_Archive_" + stamp());
     const o = { ...opts, split, layout, handles, parallel: lanes };
     try {
@@ -441,6 +441,7 @@ export default function Pack({ report = () => {} }) {
             </div>
           </div>
           <SizeBars before={sum.before} after={sum.after} />
+          {/_Archive\.prproj$/i.test(scan.projectName || "") && <p className="msg warn">This project is already an archive copy made by Pack. To pack your real project, open the original first (after a pack: <b>Back to original project</b>).</p>}
           {sum.missing > 0 && <p className="msg warn">{sum.missing === 1 ? "1 file is missing on disk. It stays offline" : sum.missing + " files are missing on disk. They stay offline"} in the archive copy. Relink first if you need {sum.missing === 1 ? "it" : "them"}.</p>}
 
           {free != null && <p className={tooBig ? "msg bad" : "help num"}>{tooBig
