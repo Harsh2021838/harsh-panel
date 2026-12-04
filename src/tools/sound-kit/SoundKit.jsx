@@ -71,7 +71,8 @@ function askBox(shadow, message, value, withInput, done) {
   if (input) input.value = value || "";
   const close = () => wrap.remove();
   wrap.querySelector(".ask-no").onclick = close;
-  wrap.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+  // Keys typed in the box stay in the box (the sound list has its own arrow/space/enter shortcuts).
+  ["keydown", "keyup", "keypress"].forEach((t) => wrap.addEventListener(t, (e) => { e.stopPropagation(); if (t === "keydown" && e.key === "Escape") close(); }));
   wrap.querySelector("form").onsubmit = (e) => {
     e.preventDefault();
     const v = input ? input.value : true;
@@ -79,7 +80,9 @@ function askBox(shadow, message, value, withInput, done) {
     close(); done(v);
   };
   shadow.querySelector(".csk-body").appendChild(wrap);
-  setTimeout(() => (input || wrap.querySelector(".ask-yes")).focus(), 0);
+  const focus = () => { const el = input || wrap.querySelector(".ask-yes"); el.focus(); if (input) input.select(); };
+  setTimeout(focus, 0); setTimeout(focus, 120); // again once the box has been laid out
+  wrap.addEventListener("mousedown", (e) => { if (e.target === wrap) { e.preventDefault(); focus(); } });
 }
 
 // Frameshift's look over the original stylesheet: flat surfaces, the Premiere label colour as each
@@ -134,7 +137,9 @@ const LOOK_CSS = `
 `;
 
 const ASK_CSS = ".csk-body { position: relative; }" +
-  ".ask { position: absolute; inset: 0; z-index: 50; display: flex; align-items: flex-start; justify-content: center; padding: 64px 12px; background: rgba(0,0,0,.45); }" +
+  // Fixed to the panel window, not to the sound list: with a long list scrolled down, a box placed
+  // at the top of the list was off screen, so there was nowhere to type the name.
+  ".ask { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 50; display: flex; align-items: center; justify-content: center; padding: 12px; background: rgba(0,0,0,.55); }" +
   ".ask-box { width: 100%; max-width: 320px; background: var(--bg); background-image: linear-gradient(var(--panel), var(--panel)); border: 1px solid var(--line); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; box-shadow: 0 10px 30px rgba(0,0,0,.4); }" +
   ".ask-msg { margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--text); }" +
   ".ask-input { height: 30px; width: 100%; }" +
