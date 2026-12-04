@@ -22,7 +22,7 @@ import Tidy from "./tools/tidy/Tidy.jsx";
 import { Folder as FolderIcon } from "./icons.jsx";
 import "./styles.css";
 
-const VERSION = "2.32.0";
+const VERSION = "2.33.0";
 
 // The four sections. Add a tool by putting it in a section's `tools` list
 // (or drop a plugin file into /plugins, see plugins/README.md).
@@ -148,6 +148,9 @@ function App() {
   const menuRef = useRef(null);
   const reload = () => listClients().then(setClients).catch(() => {});
   useEffect(() => { reload(); }, []);
+  // Client DNA and Assets read the library fresh each time they are opened, so a change made
+  // outside the panel (or in the other app) shows without restarting.
+  useEffect(() => { if (tab === "client-dna" || tab === "assets") reload(); }, [tab]);
   useEffect(() => { try { clientId ? localStorage.setItem("harsh.client", clientId) : localStorage.removeItem("harsh.client"); } catch (e) {} }, [clientId]);
   useEffect(() => {
     if (!menu) return;

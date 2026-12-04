@@ -99,7 +99,7 @@ function View({ client, onEdit, onAssets }) {
       {highlightsOf(client).length > 0 && (
         <section className="block">
           <h3 className="block-title">Highlight colours <span className="dim">for highlighted words and accents</span></h3>
-          <div className="swatches hl">{highlightsOf(client).map((c, i) => <Swatch key={i} c={c} wide onCopy={copy} onApply={apply} />)}</div>
+          <div className="swatches hilite">{highlightsOf(client).map((c, i) => <Swatch key={i} c={c} wide onCopy={copy} onApply={apply} />)}</div>
         </section>
       )}
 

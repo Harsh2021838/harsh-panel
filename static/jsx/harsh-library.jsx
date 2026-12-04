@@ -72,13 +72,98 @@
         return f;
     }
 
+    // Where the open project is saved ("" until it has been saved once).
+    api.projectInfo = function () {
+        if (!app.project) return { path: "" };
+        if (isAE()) return { path: app.project.file ? app.project.file.fsName : "" };
+        return { path: app.project.path || "" };
+    };
+
+    function findByPath(bin, p) {
+        for (var i = 0; i < bin.children.numItems; i++) {
+            var c = bin.children[i];
+            if (c.type === 2) { var hit = findByPath(c, p); if (hit) return hit; continue; }
+            var mp = "";
+            try { mp = c.getMediaPath() || ""; } catch (e) {}
+            if (mp === p) return c;
+        }
+        return null;
+    }
+    function busyAt(track, t0, t1) {
+        for (var k = 0; k < track.clips.numItems; k++) {
+            var c = track.clips[k];
+            if (c.start.seconds < t1 - 0.001 && c.end.seconds > t0 + 0.001) return true;
+        }
+        return false;
+    }
+
+    // Put files on the timeline at the playhead: each on the lowest free track above V1 / A1,
+    // one after another. After Effects: as new layers in the open comp at the current time.
+    // a.paths: files (already inside the project folder); a.bin: bin for new imports.
+    api.placeFiles = function (a) {
+        if (!app.project) throw new Error("Open a project first.");
+        var placed = 0, track = 0, kind = "";
+        if (isAE()) {
+            var comp = app.project.activeItem;
+            if (!(comp instanceof CompItem)) throw new Error("Open a comp first.");
+            app.beginUndoGroup("Frameshift place");
+            try {
+                for (var p = 0; p < a.paths.length; p++) {
+                    var item = null;
+                    for (var i = 1; i <= app.project.numItems; i++) {
+                        var it = app.project.item(i);
+                        if (it instanceof FootageItem && it.mainSource instanceof FileSource && it.mainSource.file && it.mainSource.file.fsName === new File(a.paths[p]).fsName) { item = it; break; }
+                    }
+                    if (!item) item = app.project.importFile(new ImportOptions(new File(a.paths[p])));
+                    var layer = comp.layers.add(item);
+                    layer.startTime = comp.time;
+                    placed++;
+                }
+            } finally { app.endUndoGroup(); }
+            return { placed: placed, where: comp.name };
+        }
+        var seq = app.project.activeSequence;
+        if (!seq) throw new Error("Open a sequence in the timeline first.");
+        var missing = [];
+        for (var m = 0; m < a.paths.length; m++) if (!findByPath(app.project.rootItem, a.paths[m])) missing.push(a.paths[m]);
+        if (missing.length) api.importFiles({ paths: missing, bin: a.bin });
+        var at = seq.getPlayerPosition().seconds;
+        for (var q = 0; q < a.paths.length; q++) {
+            var pi = findByPath(app.project.rootItem, a.paths[q]);
+            if (!pi) throw new Error("Premiere couldn\u2019t import " + String(a.paths[q]).split(/[\\\/]/).pop() + ".");
+            var audio = /\.(wav|mp3|aif|aiff|m4a|aac|flac|ogg)$/i.test(a.paths[q]);
+            var tracks = audio ? seq.audioTracks : seq.videoTracks;
+            var dur = 5;
+            try { var d = pi.getOutPoint().seconds - pi.getInPoint().seconds; if (d > 0) dur = d; } catch (e2) {}
+            var target = -1;
+            for (var t = tracks.numTracks > 1 ? 1 : 0; t < tracks.numTracks; t++) {
+                var locked = false;
+                try { locked = tracks[t].isLocked(); } catch (eL) {}
+                if (!locked && !busyAt(tracks[t], at, at + dur)) { target = t; break; }
+            }
+            if (target < 0) throw new Error("No " + (audio ? "audio" : "video") + " track has room for this at the playhead. Add a track or move the playhead, then try again.");
+            var before = tracks[target].clips.numItems, when = new Time();
+            when.seconds = at;
+            try { tracks[target].overwriteClip(pi, when); } catch (e3) {}
+            if (tracks[target].clips.numItems === before) { try { tracks[target].overwriteClip(pi, at); } catch (e4) {} }
+            if (tracks[target].clips.numItems === before) throw new Error("Premiere didn\u2019t place " + pi.name + ". Drag it from the Project panel instead.");
+            placed++; track = target + 1; kind = audio ? "A" : "V";
+            at += dur;
+        }
+        return { placed: placed, where: kind + track };
+    };
+
     // Premiere: put a motion graphics template at the playhead on the lowest free-looking track.
     api.placeMogrt = function (a) {
         if (isAE()) throw new Error("Templates are placed from Premiere Pro.");
         var seq = app.project.activeSequence;
         if (!seq) throw new Error("Open a sequence in the timeline first.");
         var t = seq.getPlayerPosition().ticks;
-        var track = Math.max(0, seq.videoTracks.numTracks - 1);
+        var track = Math.max(0, seq.videoTracks.numTracks - 1), at = seq.getPlayerPosition().seconds;
+        // lowest track above V1 with 5 free seconds at the playhead; else the top track
+        for (var v = seq.videoTracks.numTracks > 1 ? 1 : 0; v < seq.videoTracks.numTracks; v++) {
+            if (!busyAt(seq.videoTracks[v], at, at + 5)) { track = v; break; }
+        }
         var clip = seq.importMGT(a.path, t, track, Math.max(0, seq.audioTracks.numTracks - 1));
         if (!clip) throw new Error("Premiere couldn\u2019t place that template.");
         return { track: track + 1 };

@@ -262,6 +262,38 @@ export function hexToRgb(h) { const n = parseInt(normHex(h).slice(1), 16); retur
 export function inkOn(h) { const [r, g, b] = hexToRgb(h); return (r * 299 + g * 587 + b * 114) / 1000 > 150 ? "#141414" : "#ffffff"; }
 export { path };
 
+// ------------------------------------------------- assets inside the project
+/** The project's own asset folder: "<video folder>/Asset" beside PP, or "Asset" next to the project file. */
+export function projectAssetDir(projectFile) {
+  if (!projectFile) return "";
+  const here = path.dirname(projectFile);
+  const base = /^(\d+[ _-]*)?pp$/i.test(path.basename(here)) ? path.dirname(here) : here;
+  let name = "Asset";
+  try {
+    const hit = fs.readdirSync(base).filter((n) => /^(\d+[ _-]*)?assets?$/i.test(n) && fs.statSync(path.join(base, n)).isDirectory())[0];
+    if (hit) name = hit;
+  } catch (e) {}
+  return path.join(base, name);
+}
+/**
+ * Copy library files into the project's asset folder, so the project still has them when it is
+ * shared. A file that is already there (same name and size) is reused. Returns the new paths.
+ */
+export function copyToProject(paths, projectFile) {
+  const dir = projectAssetDir(projectFile);
+  if (!dir) return { paths, dir: "" };
+  ensure(dir);
+  const out = paths.map((src) => {
+    const size = fs.statSync(src).size;
+    const ext = path.extname(src), stem = path.basename(src, ext);
+    let dst = path.join(dir, stem + ext), n = 2;
+    while (fs.existsSync(dst) && fs.statSync(dst).size !== size) dst = path.join(dir, stem + " " + n++ + ext);
+    if (!fs.existsSync(dst)) fs.copyFileSync(src, dst);
+    return dst;
+  });
+  return { paths: out, dir };
+}
+
 // ---------------------------------------------------------- whole library
 function copyDir(src, dst) {
   ensure(dst);

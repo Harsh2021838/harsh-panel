@@ -765,19 +765,26 @@
         if (!item) fail("Premiere couldn't import " + f.name + ".");
         return ppPlace(item, a.at);
     }
-    // Put a project item at the playhead on the lowest free video track.
+    // Put a project item at the playhead on the lowest video track that is free for the item's
+    // whole length (not only at the playhead), so nothing already on the timeline is overwritten.
+    // V1 is left alone when the sequence has more tracks.
+    function ppItemSeconds(item) {
+        try { var d = item.getOutPoint().seconds - item.getInPoint().seconds; if (d > 0) return d; } catch (e) {}
+        return 5;
+    }
     function ppPlace(item, atSec) {
         var seq = app.project.activeSequence;
         if (!seq) return { into: "" };
         var t = seq.getPlayerPosition();
         if (atSec !== undefined && atSec !== null) { t = new Time(); t.seconds = atSec; }
-        var at = t.seconds;
+        var at = t.seconds, until = at + ppItemSeconds(item);
         var tracks = seq.videoTracks;
-        for (var k = 0; k < tracks.numTracks; k++) {
+        for (var k = tracks.numTracks > 1 ? 1 : 0; k < tracks.numTracks; k++) {
             var tr = tracks[k], busy = false;
+            try { if (tr.isLocked()) continue; } catch (eL) {}
             for (var c = 0; c < tr.clips.numItems; c++) {
                 var cl = tr.clips[c];
-                if (cl.start.seconds <= at + 0.0001 && cl.end.seconds > at + 0.0001) { busy = true; break; }
+                if (cl.start.seconds < until - 0.0001 && cl.end.seconds > at + 0.0001) { busy = true; break; }
             }
             if (!busy) {
                 tr.overwriteClip(item, t);
@@ -789,7 +796,7 @@
                 return { into: seq.name, track: "V" + (k + 1), end: end };
             }
         }
-        fail("Every video track has a clip at the playhead. Add a video track, then try again.");
+        fail("No video track has room for this at the playhead. Add a video track or move the playhead, then try again.");
     }
     // Saved animations come into Premiere straight from their .aep (Dynamic Link), no render needed.
     // a: { aep, compName, name }

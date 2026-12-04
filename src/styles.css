@@ -422,6 +422,10 @@ input[type="checkbox"] { accent-color: var(--mark); margin: 0; width: 13px; heig
 .thumb-ext { font-size: 9.5px; font-weight: 700; letter-spacing: 0.04em; color: var(--ink-3); }
 .card-name { font-size: 11.5px; color: var(--ink); font-weight: 500; padding: 0 2px; }
 .card-sub { font-size: 10.5px; color: var(--ink-3); padding: 0 2px; }
+.grid > li { min-width: 0; }
+.card { min-width: 0; overflow: hidden; }
+.card-name, .card-sub { display: block; width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card[draggable="true"] { cursor: grab; }
 .action-bar {
   position: sticky; bottom: 0; z-index: 4; display: flex; align-items: center; gap: 6px; margin: 4px -12px -18px; padding: 8px 12px;
   border-top: 1px solid var(--line); background: var(--bg); box-shadow: 0 -8px 20px rgba(0, 0, 0, 0.25);
@@ -464,8 +468,8 @@ input[type="checkbox"] { accent-color: var(--mark); margin: 0; width: 13px; heig
 .banner .icon-btn { color: inherit; }
 
 /* client contact + style links */
-.swatches.hl { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
-.swatches.hl .swatch.wide { margin-top: 0; }
+.swatches.hilite { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+.swatches.hilite .swatch.wide { margin-top: 0; }
 .links { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
 .links li { display: flex; align-items: center; gap: 8px; padding: 5px 2px; border-bottom: 1px solid var(--line); min-width: 0; }
 .links li:last-child { border-bottom: 0; }
